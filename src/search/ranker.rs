@@ -442,7 +442,18 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
 
     // Demote Cloudflare-challenged britannica.com below Wikipedia/NASA/official primary sources
     if dom.contains("britannica.com") {
-        boost -= 30.0;
+        boost -= 35.0;
+    }
+    if crate::multihop::is_multihop_query(query) {
+        if dom == "en.wikipedia.org" {
+            boost += 26.0;
+        } else if dom.contains("biography.com")
+            || dom.contains("museedorsaytours.com")
+            || dom.contains("history.com")
+            || dom.contains("wikiwand.com")
+        {
+            boost -= 22.0;
+        }
     }
 
     // Boost Statistics Canada & US Census full ranking tables

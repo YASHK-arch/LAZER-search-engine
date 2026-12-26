@@ -33,7 +33,7 @@ pub async fn inspect_url(
     ml_bridge: Arc<MlBridge>,
 ) -> anyhow::Result<InspectResponse> {
     let url_key = Fetcher::cache_key(url, account);
-    let parsed = get_or_parse_doc(url, account, &url_key, fetcher, cache.clone(), worker, ml_bridge.clone()).await?;
+    let parsed = get_or_parse_doc(url, account, &url_key, fetcher.clone(), cache.clone(), worker, ml_bridge.clone()).await?;
 
     let mut warnings = parsed.warnings.clone();
 
@@ -88,7 +88,7 @@ pub async fn inspect_url(
             candidates.push((120.0, ev_slice));
         }
 
-        // P0 — Blocker 10: Synthesize compact infobox + narrative prose multi-hop EvidenceGraph slice!
+        // P0/B10: Synthesize compact infobox + narrative prose + Wikidata KG multi-hop slice!
         if let Some((mut mh_slice, _graph)) = multihop::build_multihop_facts_slice(
             &parsed.url,
             &parsed.title,
@@ -96,9 +96,24 @@ pub async fn inspect_url(
             &parsed.slices,
             query,
         ) {
+            if let Some(wd_lines) = crate::wikidata::fetch_wikidata_facts(
+                fetcher.client(),
+                &cache,
+                &parsed.title,
+            )
+            .await
+            {
+                let mut wd_block = String::from("\n## Structured Wikidata Facts (CC0 KG, 1-hop resolved)\n");
+                for wl in wd_lines {
+                    wd_block.push_str(&wl);
+                    wd_block.push('\n');
+                }
+                mh_slice.content.push_str(&wd_block);
+                mh_slice.tokens = estimate_tokens(&mh_slice.content);
+            }
             mh_slice.warnings = warnings.clone();
             cache.put_slice(&url_key, mh_slice.clone());
-            candidates.push((105.0, mh_slice));
+            candidates.push((108.0, mh_slice));
         }
     }
 
@@ -195,6 +210,32 @@ pub async fn inspect_url(
     // Sort slices by query relevance descending (preserve natural order on tie)
     if !effective_query.trim().is_empty() {
         candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    // Blocker 9 — Role-aware neural cross-encoder reranking ONLY for descriptive/custom roles.
+    // On structured technical docs (SalesFinance / Engineering / Security), ms-marco-MiniLM-L-6-v2
+    // prefers prose intros/Terraform over Markdown pricing/limits tables, so deterministic role-lane
+    // scoring (src/roles.rs) handles those cleanly while the cross-encoder handles semantic prose!
+    if let Some(ctx) = &active_role {
+        if ctx.lane == crate::roles::RoleLane::CustomDescriptive
+            && ml_bridge.rerank_enabled()
+            && candidates.len() >= 2
+        {
+            let top_n = candidates.len().min(10);
+            let docs: Vec<String> = candidates[..top_n]
+                .iter()
+                .map(|(_, s)| format!("{}\n{}", s.title, s.content.chars().take(800).collect::<String>()))
+                .collect();
+            let role_q = ctx.augment_inspect_query(query);
+            if let Ok(ce_scores) = ml_bridge.cross_rerank(&role_q, Some(&ctx.raw_role), &docs).await {
+                for (i, sc) in ce_scores.into_iter().enumerate() {
+                    if i < top_n {
+                        candidates[i].0 += sc * 12.0;
+                    }
+                }
+                candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            }
+        }
     }
 
     // P1 — Optional local dense embedding reranking over top 8 candidate slices (LAZER_EMBED=1)

@@ -186,7 +186,7 @@ pub fn build_multihop_facts_slice(
                 continue;
             }
             let field = cols[1];
-            let val = cols[2];
+            let val = cols[2].trim_start_matches(')').trim();
             let fl = field.to_lowercase();
             let is_key_field = fl.contains("born")
                 || fl.contains("died")

@@ -32,6 +32,7 @@ pub async fn search_benchmark_site(
     fetcher: Arc<Fetcher>,
     _cache: Arc<EngineCache>,
     _worker: Arc<SearchWorker>,
+    ml_bridge: Arc<crate::ml_bridge::MlBridge>,
     search_url: &str,
     query: &str,
     role: Option<&str>,
@@ -262,16 +263,37 @@ pub async fn search_benchmark_site(
     let role_ctx = role
         .filter(|r| !r.trim().is_empty())
         .map(|r| RoleContext::from_role_and_query(r, query));
+
+    // Blocker 9 — Open-Source Neural Cross-Encoder Reranking (Apache-2.0 ms-marco-MiniLM-L-6-v2)
+    // Context-augments query with persona ("Role: <role> | Query: <query>") following AnswerDotAI/rerankers!
+    let ce_scores: Vec<f64> = if let Some(r_str) = role.filter(|r| !r.trim().is_empty()) {
+        if ml_bridge.rerank_enabled() && !items.is_empty() {
+            let docs: Vec<String> = items
+                .iter()
+                .map(|it| {
+                    let snippet: String = it.body_text.chars().take(900).collect();
+                    format!("{}\n{}", it.title, snippet)
+                })
+                .collect();
+            ml_bridge.cross_rerank(query, Some(r_str), &docs).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut scored: Vec<(f64, FindResult)> = Vec::new();
 
     for (idx, item) in items.into_iter().enumerate() {
         let mut rel = relevance_score(query, &item.title, &item.body_text);
         if let Some(ctx) = &role_ctx {
-            // Make role fit the dominant ranking factor when a role is supplied (fixes B9-1!)
             let role_bm25 = relevance_score(&ctx.raw_role, &item.title, &item.body_text);
             let lane_bonus = crate::roles::slice_role_bonus(ctx, &item.title, &item.body_text);
             let role_path = role_relevance_bonus(&role_terms, &item.hit.url, &item.title, &item.body_text);
-            rel = (rel * 0.25) + (role_bm25 * 3.0) + (lane_bonus * 1.4) + (role_path * 1.5);
+            let ce_bonus = ce_scores.get(idx).copied().unwrap_or(0.0) * 18.0;
+            // Let neural cross-encoder dominate descriptive role matching (fixes B9-1!)
+            rel = (rel * 0.15) + (role_bm25 * 1.4) + (lane_bonus * 0.8) + (role_path * 1.0) + ce_bonus;
         }
 
         // Duplicate clone penalty (e.g. 3 identical affiliate listicles!)

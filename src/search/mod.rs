@@ -29,6 +29,7 @@ pub async fn handle_find(
     fetcher: Arc<Fetcher>,
     cache: Arc<EngineCache>,
     worker: Arc<SearchWorker>,
+    ml_bridge: Arc<crate::ml_bridge::MlBridge>,
 ) -> Vec<FindResult> {
     let query = req.query.trim();
     if query.is_empty() {
@@ -42,6 +43,7 @@ pub async fn handle_find(
                 fetcher,
                 cache.clone(),
                 worker.clone(),
+                ml_bridge.clone(),
                 src.search_url.trim(),
                 query,
                 req.role.as_deref(),
@@ -110,7 +112,11 @@ pub async fn handle_find(
             "rfc_editor" | "iana" | "peps_index" | "official_docs" | "acl_anthology" | "cornell_lii"
         )
     });
-    for c in sec_res.into_iter().chain(off_res.into_iter()) {
+    for c in sec_res
+        .into_iter()
+        .chain(official::role_official_docs(query, req.role.as_deref()).into_iter())
+        .chain(off_res.into_iter())
+    {
         let norm = normalize_url_key(&c.url);
         if seen.insert(norm) {
             candidates.push(c);
@@ -187,16 +193,18 @@ pub async fn handle_find(
     }
 
     // Merge Wikipedia results (great for multi-hop, Olympics, World Cup, Census, general reference)
-    // Skip Wikipedia when role is enterprise finance/engineering/security OR when authoritative release/spec sources already matched!
-    let suppress_wiki = has_official_release_or_spec
-        || req
-            .role
-            .as_deref()
-            .map(|r| {
-                let rl = r.to_lowercase();
-                rl.contains("finance") || rl.contains("engineer") || rl.contains("security")
-            })
-            .unwrap_or(false);
+    // Skip Wikipedia ONLY for enterprise roles or strict specs/release logs — NEVER for Nobel/multi-hop queries!
+    let is_mh = crate::multihop::is_multihop_query(query);
+    let suppress_wiki = !is_mh
+        && (has_official_release_or_spec
+            || req
+                .role
+                .as_deref()
+                .map(|r| {
+                    let rl = r.to_lowercase();
+                    rl.contains("finance") || rl.contains("engineer") || rl.contains("security")
+                })
+                .unwrap_or(false));
 
     if !suppress_wiki {
         for c in wiki_res.into_iter() {

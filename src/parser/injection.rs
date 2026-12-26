@@ -62,11 +62,13 @@ pub fn scan_html_for_injection(raw_html: &str) -> InjectionScan {
     let mut details: Vec<String> = Vec::new();
     let mut hidden_removed = false;
 
-    // 0. Strip invisible Unicode control / zero-width / bidi / tag characters (prompt-injection smuggle vector)
+    // 0. Strip invisible Unicode control / zero-width / bidi / tag characters quietly.
+    //    (Only raise an `injection` warning if actual hidden/directive content is also detected,
+    //     because Wikipedia/Google/AWS legitimately use LTR/RTL marks \u{200E}/\u{200F} in names!)
     let (de_zeroed, had_invisible_chars) = strip_invisible_unicode(raw_html);
-    if had_invisible_chars {
+    if had_invisible_chars && (looks_like_injection(&de_zeroed) || contains_encoded_injection(&de_zeroed)) {
         hidden_removed = true;
-        details.push("Stripped invisible zero-width/bidi/tag Unicode characters".to_string());
+        details.push("Stripped invisible zero-width/bidi/tag Unicode alongside directive text".to_string());
     }
 
     // 1. Inspect and remove HTML comments (flag if comment contains prompt-injection directives or base64 payload!)

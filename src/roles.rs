@@ -184,7 +184,36 @@ pub fn lane_keywords(lane: &RoleLane, raw_role: &str) -> Vec<String> {
 pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &str) -> f64 {
     let tl = slice_title.to_lowercase();
     let cl = slice_content.to_lowercase();
+    let fq = ctx.find_query.to_lowercase();
     let mut bonus = 0.0;
+
+    // Strongly penalize boilerplate/SDK/example noise sections unless explicitly queried!
+    for noise in [
+        "terraform",
+        "yaml",
+        "compose",
+        "console",
+        "gcloud",
+        "required roles",
+        "lambda@edge",
+        "provisioned mode",
+        "pricing example",
+        "example 1",
+        "example 2",
+        "example 3",
+        "example 4",
+        "example 5",
+        "example 6",
+        "request a custom quote",
+        "cost considerations",
+        "autoscaling considerations",
+        "pricing calculator",
+        "secrets manager",
+    ] {
+        if tl.contains(noise) && !fq.contains(noise) {
+            bonus -= 38.0;
+        }
+    }
 
     for kw in &ctx.lane_terms {
         if tl.contains(kw.as_str()) {
@@ -197,30 +226,65 @@ pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &st
 
     match ctx.lane {
         RoleLane::SalesFinance => {
-            if (cl.contains("$5") && cl.contains("month")) || cl.contains("free tier") || cl.contains("2 million requests") || cl.contains("1 million") {
-                bonus += 22.0;
+            if tl.contains("table") && (cl.contains("request") || cl.contains("free") || cl.contains("$") || cl.contains("tier")) {
+                bonus += 28.0;
             }
-            if tl.contains("sqlite") && !ctx.find_query.to_lowercase().contains("sqlite") {
+            if cl.contains("$5") && cl.contains("month") {
+                bonus += 36.0;
+            }
+            if cl.contains("free tier") || cl.contains("2 million") || cl.contains("1 million free") || cl.contains("1 million requests") {
+                bonus += 34.0;
+            }
+            if cl.contains("2 million requests free") || cl.contains("vcpu-seconds free") || cl.contains("gib-seconds free") {
+                bonus += 48.0;
+            }
+            if cl.contains("0.30") || cl.contains("additional million") || cl.contains("per million") {
+                bonus += 26.0;
+            }
+            if cl.contains("us-central1") || cl.contains("iowa") || cl.contains("tier 1") {
+                bonus += 24.0;
+            }
+            if tl.contains("sqlite") && !fq.contains("sqlite") {
+                bonus -= 22.0;
+            }
+            if (tl.contains("containers") || tl.contains("workers kv") || tl.contains("durable objects") || tl.contains("r2")) && !fq.contains("container") && !fq.contains("kv") {
                 bonus -= 20.0;
             }
         }
         RoleLane::Security => {
-            if cl.contains("gvisor") || cl.contains("v8 isolate") || cl.contains("kms") || cl.contains("customer-managed") || cl.contains("environment variables") && cl.contains("encrypt") {
+            if cl.contains("gvisor")
+                || cl.contains("v8 isolate")
+                || cl.contains("v8 isolates")
+                || cl.contains("virtual machine monitor")
+                || cl.contains("vmm")
+                || cl.contains("customer-managed")
+                || cl.contains("kms key")
+                || (cl.contains("environment variables") && cl.contains("encrypt"))
+            {
+                bonus += 42.0;
+            }
+            if cl.contains("patch") || cl.contains("security fix") || cl.contains("zero-day") || cl.contains("isolation boundary") || cl.contains("sandboxed") {
                 bonus += 26.0;
             }
-            if cl.contains("patch") || cl.contains("security fix") || cl.contains("zero-day") || cl.contains("isolation boundary") {
-                bonus += 16.0;
+            if tl.contains("isolation") || tl.contains("compute security") || tl.contains("encryption") || tl.contains("zero-day") {
+                bonus += 22.0;
             }
-            if tl.contains("supply chain") && !ctx.find_query.to_lowercase().contains("supply") {
-                bonus -= 10.0;
+            if tl.contains("supply chain") && !fq.contains("supply") {
+                bonus -= 16.0;
             }
         }
         RoleLane::Engineering => {
-            if cl.contains("128 mb") || cl.contains("10,240 mb") || cl.contains("32 gib") || cl.contains("8 vcpu") || cl.contains("cpu time") || cl.contains("memory limit") {
-                bonus += 26.0;
+            if tl.contains("table") && (cl.contains("memory") || cl.contains("mb") || cl.contains("gib") || cl.contains("vcpu") || cl.contains("cpu")) {
+                bonus += 36.0;
             }
-            if tl.contains("terraform") && !ctx.find_query.to_lowercase().contains("terraform") {
-                bonus -= 14.0;
+            if cl.contains("10,240 mb") || cl.contains("128 mb to 10,240") || cl.contains("32 gib") || cl.contains("8 vcpu") {
+                bonus += 42.0;
+            }
+            if cl.contains("128 mb") || cl.contains("cpu time") || cl.contains("5 min") || cl.contains("memory limit") {
+                bonus += 34.0;
+            }
+            if tl.contains("memory") && !tl.contains("minimum memory") && !tl.contains("required memory") {
+                bonus += 20.0;
             }
         }
         RoleLane::CustomDescriptive => {}

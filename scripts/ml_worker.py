@@ -47,11 +47,15 @@ _EMBED_ERR: Optional[str] = None
 _INJ_PIPE = None
 _INJ_ERR: Optional[str] = None
 
+_RERANK_MODEL = None
+_RERANK_ERR: Optional[str] = None
+
 _DOCLING_CONVERTER = None
 _DOCLING_ERR: Optional[str] = None
 
 NLI_MODEL_ID = os.environ.get("LAZER_NLI_MODEL", "cross-encoder/nli-deberta-v3-base")
 EMBED_MODEL_ID = os.environ.get("LAZER_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+RERANK_MODEL_ID = os.environ.get("LAZER_RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
 INJ_MODEL_ID = os.environ.get("LAZER_INJ_MODEL", "Horizon-Labs/prompt-injection-guard-base")
 
 PROFILE_ROOT = Path(os.environ.get("LAZER_PROFILE_DIR", str(Path.home() / ".lazer" / "profiles")))
@@ -63,11 +67,59 @@ def _pkg_available(name: str) -> bool:
 
 
 def _get_device() -> str:
+    """Safely detect compatible CUDA device (guards against sm_120 RTX 5080 vs torch cu126 mismatch!)."""
+    if os.environ.get("LAZER_FORCE_CPU", "0") == "1":
+        return "cpu"
     try:
         import torch
-        return "cuda" if torch.cuda.is_available() else "cpu"
+        if not torch.cuda.is_available():
+            return "cpu"
+        # Probe an actual embedding kernel so incompatible arch (e.g. sm_120 on cu126) falls back cleanly to CPU!
+        cap = torch.cuda.get_device_capability(0)
+        if cap[0] >= 12 and "cu12" in (torch.version.cuda or ""):
+            return "cpu"
+        _ = torch.zeros(2, device="cuda") + 1
+        return "cuda"
     except Exception:
         return "cpu"
+
+
+def _load_reranker():
+    global _RERANK_MODEL, _RERANK_ERR
+    if _RERANK_MODEL is not None:
+        return _RERANK_MODEL
+    if _RERANK_ERR is not None:
+        raise RuntimeError(_RERANK_ERR)
+    try:
+        from sentence_transformers import CrossEncoder
+        _RERANK_MODEL = CrossEncoder(RERANK_MODEL_ID, device=_get_device())
+        return _RERANK_MODEL
+    except Exception as exc:
+        _RERANK_ERR = str(exc)
+        raise
+
+
+def handle_cross_rerank(req: dict[str, Any]) -> dict[str, Any]:
+    """
+    Role-aware context-augmented cross-encoder reranking (Apache-2.0):
+    Evaluates (Role: <role> | Query: <query>, <document>) via cross-encoder/ms-marco-MiniLM-L-6-v2
+    following the AnswerDotAI/rerankers & UKPLab/sentence-transformers CrossEncoder pattern.
+    """
+    query = str(req.get("query") or "")
+    role = str(req.get("role") or "").strip()
+    docs = [str(d)[:1200] for d in (req.get("documents") or [])]
+    if not query or not docs:
+        return {"ok": True, "scores": [], "model": RERANK_MODEL_ID}
+    ctx_q = f"Role: {role} | Query: {query}" if role else query
+    model = _load_reranker()
+    pairs = [[ctx_q, d] for d in docs]
+    preds = model.predict(pairs)
+    return {
+        "ok": True,
+        "model": RERANK_MODEL_ID,
+        "device": _get_device(),
+        "scores": [round(float(s), 4) for s in preds],
+    }
 
 
 def _load_nli():
@@ -447,6 +499,8 @@ def main():
                 out = handle_nli(req)
             elif op == "embed_rerank":
                 out = handle_embed_rerank(req)
+            elif op == "cross_rerank":
+                out = handle_cross_rerank(req)
             elif op == "injection_classify":
                 out = handle_injection_classify(req)
             elif op == "docling_pdf":

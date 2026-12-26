@@ -51,6 +51,7 @@ pub struct EngineCache {
     slices: DashMap<(String, String), Timed<StoredSlice>>,
     auth_cookies: DashMap<String, Timed<String>>,
     url_roles: DashMap<String, Timed<RoleContext>>,
+    wikidata: DashMap<String, Timed<Vec<String>>>,
     peps_json: DashMap<String, Timed<String>>,
     sec_tickers: DashMap<String, Timed<String>>,
 }
@@ -66,6 +67,7 @@ impl EngineCache {
             slices: DashMap::new(),
             auth_cookies: DashMap::new(),
             url_roles: DashMap::new(),
+            wikidata: DashMap::new(),
             peps_json: DashMap::new(),
             sec_tickers: DashMap::new(),
         }
@@ -214,6 +216,29 @@ impl EngineCache {
                 None
             }
         })
+    }
+
+    pub fn get_wikidata(&self, key: &str) -> Option<Vec<String>> {
+        self.wikidata.get(key).and_then(|e| {
+            if e.inserted.elapsed() < Duration::from_secs(3600) {
+                Some(e.value.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn put_wikidata(&self, key: String, facts: Vec<String>) {
+        if self.wikidata.len() > 1000 {
+            self.wikidata.clear();
+        }
+        self.wikidata.insert(
+            key,
+            Timed {
+                value: facts,
+                inserted: Instant::now(),
+            },
+        );
     }
 
     pub fn get_peps_json(&self) -> Option<String> {

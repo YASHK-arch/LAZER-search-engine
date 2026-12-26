@@ -3,3 +3,5 @@
 *.pyc
 .venv/
 .DS_Store
+
+experimentations.md

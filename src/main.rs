@@ -13,6 +13,7 @@ mod search;
 mod searcrawl;
 mod telemetry;
 mod tokens;
+mod wikidata;
 
 use axum::{
     extract::State,
@@ -84,10 +85,14 @@ async fn main() -> anyhow::Result<()> {
     let fetcher = Arc::new(Fetcher::new(cache.clone(), worker.clone(), ml_bridge.clone()));
     let telemetry = Arc::new(TelemetryLogger::from_env());
 
-    // Warm up one worker in background so first /find is fast without delaying port bind!
+    // Warm up search worker and local cross-encoder reranker in background (zero port-bind delay!)
     let warm_worker = worker.clone();
     tokio::spawn(async move {
         warm_worker.warm_up().await;
+    });
+    let warm_ml = ml_bridge.clone();
+    tokio::spawn(async move {
+        warm_ml.warm_up().await;
     });
 
     let state = AppState {
@@ -150,6 +155,7 @@ async fn find_handler(
         state.fetcher.clone(),
         state.cache.clone(),
         state.worker.clone(),
+        state.ml_bridge.clone(),
     )
     .await;
 

@@ -62,6 +62,7 @@ pub struct MlBridge {
     proc: Arc<Mutex<Option<MlProc>>>,
     nli_enabled: bool,
     embed_enabled: bool,
+    rerank_enabled: bool,
     inj_enabled: bool,
     docling_enabled: bool,
     playwright_enabled: bool,
@@ -83,6 +84,9 @@ impl MlBridge {
             proc: Arc::new(Mutex::new(None)),
             nli_enabled: env_bool("LAZER_NLI", master),
             embed_enabled: env_bool("LAZER_EMBED", master),
+            // Enable fast local Apache-2.0 cross-encoder/ms-marco-MiniLM-L-6-v2 (cached, ~107ms CPU!)
+            // specifically for B9 role-aware reranking! Disable via LAZER_RERANK=0.
+            rerank_enabled: env_bool("LAZER_RERANK", true),
             inj_enabled: env_bool("LAZER_INJECTION_ML", master),
             docling_enabled: env_bool("LAZER_DOCLING", false),
             playwright_enabled: env_bool("LAZER_PLAYWRIGHT", false),
@@ -95,6 +99,10 @@ impl MlBridge {
 
     pub fn embed_enabled(&self) -> bool {
         self.embed_enabled
+    }
+
+    pub fn rerank_enabled(&self) -> bool {
+        self.rerank_enabled
     }
 
     pub fn inj_enabled(&self) -> bool {
@@ -165,6 +173,15 @@ impl MlBridge {
     }
 
     #[allow(dead_code)]
+    pub async fn warm_up(&self) {
+        if self.rerank_enabled {
+            let _ = self
+                .cross_rerank("warmup", Some("general"), &["warmup document".to_string()])
+                .await;
+        }
+    }
+
+    #[allow(dead_code)]
     pub async fn ping(&self) -> Result<serde_json::Value> {
         self.call(&serde_json::json!({"op": "ping"}), 10).await
     }
@@ -215,6 +232,38 @@ impl MlBridge {
         if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             return Err(anyhow!(
                 "embed_rerank error: {}",
+                val.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+            ));
+        }
+        Ok(serde_json::from_value(
+            val.get("scores").cloned().unwrap_or(serde_json::json!([])),
+        )?)
+    }
+
+    /// Role-aware context-augmented cross-encoder reranking (`cross-encoder/ms-marco-MiniLM-L-6-v2`, Apache-2.0).
+    pub async fn cross_rerank(
+        &self,
+        query: &str,
+        role: Option<&str>,
+        documents: &[String],
+    ) -> Result<Vec<f64>> {
+        if !self.rerank_enabled || documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let val = self
+            .call(
+                &serde_json::json!({
+                    "op": "cross_rerank",
+                    "query": query,
+                    "role": role.unwrap_or(""),
+                    "documents": documents,
+                }),
+                12,
+            )
+            .await?;
+        if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(anyhow!(
+                "cross_rerank error: {}",
                 val.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
             ));
         }
