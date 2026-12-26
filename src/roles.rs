@@ -263,8 +263,19 @@ pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &st
             {
                 bonus += 42.0;
             }
-            if cl.contains("patch") || cl.contains("security fix") || cl.contains("zero-day") || cl.contains("isolation boundary") || cl.contains("sandboxed") {
-                bonus += 26.0;
+            if cl.contains("patch")
+                || cl.contains("security fix")
+                || cl.contains("zero-day")
+                || cl.contains("isolation boundary")
+                || cl.contains("sandboxed")
+                || cl.contains("embargo")
+                || cl.contains("before public")
+                || cl.contains("v8 fix")
+                || cl.contains("within minutes")
+                || cl.contains("within hours")
+                || cl.contains("rapidly")
+            {
+                bonus += 28.0;
             }
             if tl.contains("isolation") || tl.contains("compute security") || tl.contains("encryption") || tl.contains("zero-day") {
                 bonus += 22.0;

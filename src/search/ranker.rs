@@ -440,6 +440,9 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
         boost -= 30.0;
     }
 
+    // STORM Reliable-Source Gate (Rust port of stanford-oval/storm GENERALLY_UNRELIABLE/DEPRECATED)
+    boost -= crate::storm_sources::storm_unreliability_penalty(&dom);
+
     // Demote Cloudflare-challenged britannica.com below Wikipedia/NASA/official primary sources
     if dom.contains("britannica.com") {
         boost -= 35.0;
@@ -447,12 +450,6 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
     if crate::multihop::is_multihop_query(query) {
         if dom == "en.wikipedia.org" {
             boost += 26.0;
-        } else if dom.contains("biography.com")
-            || dom.contains("museedorsaytours.com")
-            || dom.contains("history.com")
-            || dom.contains("wikiwand.com")
-        {
-            boost -= 22.0;
         }
     }
 
@@ -616,8 +613,12 @@ pub fn rank_candidates(
 
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Keep concise top 6 results (drastically reduces /find token footprint!)
-    scored.into_iter().take(6).map(|(_, r)| r).collect()
+    // SearchClaw SourceDiversityGate: prevent single secondary domain from dominating top results
+    let diverse = crate::searchclaw::enforce_source_diversity(
+        scored.into_iter().map(|(_, r)| r).collect(),
+        2,
+    );
+    diverse.into_iter().take(6).collect()
 }
 
 pub fn extract_domain(url: &str) -> String {

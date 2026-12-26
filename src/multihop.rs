@@ -109,9 +109,14 @@ pub fn is_multihop_query(query: &str) -> bool {
         || ql.contains("original designer")
         || ql.contains("architect")
         || ql.contains("founded")
+        || ql.contains("founding year")
         || ql.contains("opened")
+        || ql.contains("opening year")
         || ql.contains("dedication")
         || ql.contains("launch year")
+        || ql.contains("launch date")
+        || ql.contains("biography")
+        || ql.contains("born in")
         || ql.contains("red cross")
         || ql.contains("transistor")
         || ql.contains("penicillin")
@@ -298,6 +303,11 @@ pub fn build_multihop_facts_slice(
         content.push_str(l);
         content.push('\n');
     }
+
+    // SearchClaw PlanCompletenessTracker: compact sub-task coverage line
+    let cov = crate::searchclaw::check_subtask_coverage(&graph.sub_questions, &content);
+    let satisfied = cov.iter().filter(|(ok, _)| *ok).count();
+    content.push_str(&format!("\nSub-task coverage: {}/{}\n", satisfied, cov.len()));
 
     let slice = StoredSlice {
         slice_id: "multihop-facts".to_string(),

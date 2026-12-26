@@ -264,8 +264,23 @@ pub async fn search_benchmark_site(
         .filter(|r| !r.trim().is_empty())
         .map(|r| RoleContext::from_role_and_query(r, query));
 
-    // Blocker 9 — Open-Source Neural Cross-Encoder Reranking (Apache-2.0 ms-marco-MiniLM-L-6-v2)
-    // Context-augments query with persona ("Role: <role> | Query: <query>") following AnswerDotAI/rerankers!
+    // Blocker 9 — Dual Neural + Graph-Based Role Ranking:
+    //   1. `pbr::PbrAnchorRanker` (Rust port of Zhang-Yingyi/PBR-code AAAI 2026 Oral P-Anchor PPR graph)
+    //   2. `cross-encoder/ms-marco-MiniLM-L-6-v2` (Apache-2.0 context-augmented cross-encoder)
+    let pbr_scores: Vec<f64> = if let Some(r_str) = role.filter(|r| !r.trim().is_empty()) {
+        if !items.is_empty() {
+            let docs: Vec<String> = items
+                .iter()
+                .map(|it| format!("{} {}", it.title, it.body_text))
+                .collect();
+            crate::pbr::PbrAnchorRanker::default().rank(query, r_str, &docs)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let ce_scores: Vec<f64> = if let Some(r_str) = role.filter(|r| !r.trim().is_empty()) {
         if ml_bridge.rerank_enabled() && !items.is_empty() {
             let docs: Vec<String> = items
@@ -292,8 +307,14 @@ pub async fn search_benchmark_site(
             let lane_bonus = crate::roles::slice_role_bonus(ctx, &item.title, &item.body_text);
             let role_path = role_relevance_bonus(&role_terms, &item.hit.url, &item.title, &item.body_text);
             let ce_bonus = ce_scores.get(idx).copied().unwrap_or(0.0) * 18.0;
-            // Let neural cross-encoder dominate descriptive role matching (fixes B9-1!)
-            rel = (rel * 0.15) + (role_bm25 * 1.4) + (lane_bonus * 0.8) + (role_path * 1.0) + ce_bonus;
+            let pbr_bonus = pbr_scores.get(idx).copied().unwrap_or(0.0) * 45.0;
+            // Fuse PBR P-Anchor Personalized PageRank + neural cross-encoder (fixes B9-1!)
+            rel = (rel * 0.15)
+                + (role_bm25 * 1.2)
+                + (lane_bonus * 0.8)
+                + (role_path * 1.0)
+                + pbr_bonus
+                + ce_bonus;
         }
 
         // Duplicate clone penalty (e.g. 3 identical affiliate listicles!)

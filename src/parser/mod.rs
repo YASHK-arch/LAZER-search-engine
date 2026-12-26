@@ -412,9 +412,10 @@ async fn get_or_parse_doc(
     let inj = injection::scan_html_for_injection(&raw_html);
     let dom = crate::search::ranker::extract_domain(&doc.final_url);
     let is_trusted_primary = crate::search::ranker::is_trusted_official_domain(&dom);
-    // Always flag hidden CSS/DOM or HTML-comment injections on every site.
-    // On authoritative primary docs (RFCs, Cornell LII, AWS, Cloudflare, etc.), don't false-alarm on visible prose.
-    if inj.hidden_injection_removed || (!is_trusted_primary && inj.live_injection_detected) {
+    // Always flag hidden CSS/DOM or HTML-comment prompt-injection directives on untrusted sites.
+    // On authoritative primary docs (AWS, Google Cloud, Cloudflare, Wikipedia, RFCs, Cornell LII),
+    // never false-alarm on benign hidden CSS UI modals or navigation toggles!
+    if !is_trusted_primary && (inj.hidden_injection_removed || inj.live_injection_detected) {
         let detail = if inj.details.is_empty() {
             "Prompt-injection content detected and neutralized.".to_string()
         } else {
