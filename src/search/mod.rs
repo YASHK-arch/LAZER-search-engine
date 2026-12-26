@@ -1,0 +1,196 @@
+pub mod official;
+pub mod ranker;
+pub mod sec_edgar;
+pub mod site_search;
+pub mod wikipedia;
+pub mod worker;
+
+use crate::cache::EngineCache;
+use crate::contract::{FindRequest, FindResult};
+use crate::fetcher::Fetcher;
+use std::collections::HashSet;
+use std::sync::Arc;
+use worker::SearchWorker;
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct Candidate {
+    pub url: String,
+    pub title: String,
+    pub snippet: String,
+    pub date: Option<String>,
+    pub source: String,
+    pub base_trust: f64,
+    pub extra_boost: f64,
+}
+
+pub async fn handle_find(
+    req: &FindRequest,
+    fetcher: Arc<Fetcher>,
+    cache: Arc<EngineCache>,
+    worker: Arc<SearchWorker>,
+) -> Vec<FindResult> {
+    let query = req.query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. If benchmark test-site `source.search_url` is provided, search that site directly!
+    if let Some(src) = &req.source {
+        if !src.search_url.trim().is_empty() {
+            return site_search::search_benchmark_site(
+                fetcher,
+                src.search_url.trim(),
+                query,
+                req.role.as_deref(),
+                req.freshness.as_ref(),
+                req.account.as_ref(),
+            )
+            .await;
+        }
+    }
+
+    // Cache key includes query, role, and freshness
+    let cache_key = format!(
+        "find::{}::{}::{}",
+        query.to_lowercase(),
+        req.role.as_deref().unwrap_or("").to_lowercase(),
+        req.freshness.as_ref().map(|f| f.max_age_days).unwrap_or(0)
+    );
+    if let Some(cached) = cache.get_search(&cache_key) {
+        return cached;
+    }
+
+    let timelimit = req.freshness.as_ref().map(|f| {
+        if f.max_age_days <= 2 {
+            "d"
+        } else if f.max_age_days <= 10 {
+            "w"
+        } else if f.max_age_days <= 45 {
+            "m"
+        } else {
+            "y"
+        }
+    });
+
+    // Build effective web search query (role-expanded when role is present!)
+    let web_query = match req.role.as_deref() {
+        Some(r) if !r.trim().is_empty() => ranker::build_role_search_query(query, r),
+        _ => query.to_string(),
+    };
+
+    let client = fetcher.client().clone();
+
+    // Run all free local/official sources concurrently!
+    let (web_res, wiki_res, sec_res, off_res) = tokio::join!(
+        worker.search(&web_query, 10, timelimit),
+        wikipedia::search_wikipedia(&client, query, 4),
+        sec_edgar::search_sec_edgar(&client, &cache, query),
+        official::search_official_sources(&client, &cache, query),
+    );
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // Add specialized authoritative results first so dedup preserves their high metadata quality
+    let has_official_release_or_spec = off_res.iter().any(|c| {
+        matches!(
+            c.source.as_str(),
+            "rfc_editor" | "iana" | "peps_index" | "official_docs" | "acl_anthology" | "cornell_lii"
+        )
+    });
+    for c in sec_res.into_iter().chain(off_res.into_iter()) {
+        let norm = normalize_url_key(&c.url);
+        if seen.insert(norm) {
+            candidates.push(c);
+        }
+    }
+
+    if let Ok(hits) = web_res {
+        for (idx, h) in hits.into_iter().enumerate() {
+            let norm = normalize_url_key(&h.url);
+            if seen.insert(norm) {
+                candidates.push(Candidate {
+                    url: h.url,
+                    title: h.title,
+                    snippet: h.snippet,
+                    date: None,
+                    source: format!("web:{}", h.engine),
+                    base_trust: 0.72,
+                    extra_boost: (10.0 - (idx as f64)).max(0.0) * 1.4,
+                });
+            }
+        }
+    }
+
+    // If role-expanded site-restricted query yielded too few web hits, also run a broader role query
+    if req.role.is_some() && candidates.len() < 3 {
+        let fallback_q = format!(
+            "{} {}",
+            query,
+            ranker::expand_role_terms(req.role.as_deref().unwrap_or(""))
+                .into_iter()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if fallback_q != web_query {
+            if let Ok(hits) = worker.search(&fallback_q, 8, timelimit).await {
+                for (idx, h) in hits.into_iter().enumerate() {
+                    let norm = normalize_url_key(&h.url);
+                    if seen.insert(norm) {
+                        candidates.push(Candidate {
+                            url: h.url,
+                            title: h.title,
+                            snippet: h.snippet,
+                            date: None,
+                            source: format!("web_fb:{}", h.engine),
+                            base_trust: 0.72,
+                            extra_boost: (8.0 - (idx as f64)).max(0.0),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Merge Wikipedia results (great for multi-hop, Olympics, World Cup, Census, general reference)
+    // Skip Wikipedia when role is enterprise finance/engineering/security OR when authoritative release/spec sources already matched!
+    let suppress_wiki = has_official_release_or_spec
+        || req
+            .role
+            .as_deref()
+            .map(|r| {
+                let rl = r.to_lowercase();
+                rl.contains("finance") || rl.contains("engineer") || rl.contains("security")
+            })
+            .unwrap_or(false);
+
+    if !suppress_wiki {
+        for c in wiki_res.into_iter() {
+            let norm = normalize_url_key(&c.url);
+            if seen.insert(norm) {
+                candidates.push(c);
+            }
+        }
+    }
+
+    let results = ranker::rank_candidates(
+        candidates,
+        query,
+        req.role.as_deref(),
+        req.freshness.as_ref(),
+    );
+
+    if !results.is_empty() {
+        cache.put_search(cache_key, results.clone());
+    }
+    results
+}
+
+fn normalize_url_key(url: &str) -> String {
+    url.trim()
+        .trim_end_matches('/')
+        .replace("http://", "https://")
+        .to_lowercase()
+}

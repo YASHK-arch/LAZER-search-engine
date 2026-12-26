@@ -1,0 +1,114 @@
+Produck
+Hack the Flame 2.0 · 18:06:00 left to build
+Build a search engine for agents.
+Agents search the web with tools made for people. They get old pages, spam and whole-page dumps, and then they act on them. Hand an agent the right piece of the right page, fast.
+
+See the blockers
+
+Your theme
+A duck looks at a stack of web pages through a magnifying glass
+Search for agents
+Known blockers, biggest unlocks first
+The first five are the biggest unlocks: solve one and an agent can do something it can't do today. Start from one, combine a few, or skip the list and bring your own. Everyone gets the same theme. The people, companies and numbers in the examples are made up; the research figures link to their sources.
+
+The biggest unlocks
+1
+The whole page comes back
+One fact costs the agent a 40,000-token page.
+
+In brief
+2
+The link doesn't back the claim
+Agents cite pages that never say what the agent claims they say.
+
+In brief
+3
+Pages can give orders
+Hidden text on a page can tell the agent what to do, and it may obey.
+
+In brief
+4
+Locked pages look empty
+Behind a login, the agent gets a blank shell that says it loaded fine.
+
+In brief
+5
+Old pages win
+Search ranks an outdated page above the current one, and the agent can't tell.
+
+In brief
+Also worth solving
+6
+Spam looks like an answer
+Affiliate lists and generated articles outrank the people who actually know.
+
+In brief
+7
+Charts and tables get lost
+Turning a page into plain text destroys charts, price tables and PDF columns.
+
+In brief
+8
+Every lookup takes the slow road
+Easy questions wait for a full browser, and nobody notices when a page changes.
+
+In brief
+9
+Everyone gets the same results
+The same words mean different things to a sales, security or engineering agent.
+
+In brief
+Today
+Solved
+> Northwind Cloud
+Sales
+Security
+Engineering
+1
+Company homepage
+same for every role
+2
+Encyclopedia entry
+same for every role
+3
+News from 2023
+same for every role
+Agent: Change the role. Nothing moves.
+Unlocks The right page on the first search, with no rewording.
+
+Search sees the words and not the job behind them. The same two words need different pages depending on who is asking, but every agent gets one list.
+
+Solved when one query from three roles gives three different, better top-three lists.
+
+Remove from brief
+For example
+You ask
+Three agents look up the same vendor, Northwind Cloud. Sales wants the price per seat, security wants past breaches, and engineering wants the API rate limits.
+The agent gets
+The same three links for all of them: the homepage, an encyclopedia entry and a news story from 2023.
+So it
+Each agent searches four or five more times, guessing better words.
+What it costs you
+About fifteen searches for three facts that were each one page away.
+A duck writes a list at its desk
+Or bring your own problem
+Has search failed your agent in some other way? Build that instead.
+
+What goes wrong?
+My agent can never find…
+
+What does solved look like?
+It finds it on the first try, and…
+
+The shape to build
+Any language, any stack. If you want to run your engine on our live benchmark later, expose these three calls.
+
+find
+find(query, role, freshness)
+Ranked links, each with a date, a trust score and why it fits.
+inspect
+inspect(url, query)
+An outline of the page and any warnings, without the page itself.
+open
+open(url, slice_id)
+Only the sec

@@ -1,0 +1,508 @@
+use crate::contract::{Account, FindResult, Freshness};
+use crate::fetcher::Fetcher;
+use crate::parser::dates::{detect_outdated_signals, extract_date};
+use crate::parser::injection::scan_html_for_injection;
+use crate::search::ranker::{
+    compute_spam_penalty, expand_role_terms, extract_domain, role_relevance_bonus,
+};
+use crate::tokens::{relevance_score, shingle_jaccard};
+use futures::future::join_all;
+use scraper::{Html, Selector};
+use std::collections::HashSet;
+use std::sync::Arc;
+use url::Url;
+
+#[derive(Debug, Clone)]
+struct RawSiteHit {
+    url: String,
+    title: String,
+    snippet: String,
+    date: Option<String>,
+}
+
+/// Handles `source.search_url` for benchmark test sites (`<site>-<token>.sites.hack.produck.dev`).
+/// Supports JSON search APIs, HTML search result pages, query templates (`{query}` or `?q=`),
+/// and concurrently prefetches top candidate pages to compute content-verified trust, dates,
+/// anti-spam shingle dedup, role relevance, and injection safety!
+pub async fn search_benchmark_site(
+    fetcher: Arc<Fetcher>,
+    search_url: &str,
+    query: &str,
+    role: Option<&str>,
+    freshness: Option<&Freshness>,
+    account: Option<&Account>,
+) -> Vec<FindResult> {
+    let mut query_variants = vec![query.to_string()];
+    // If role is provided, also probe with role-enriched query so site search surfaces role-specific pages
+    if let Some(r) = role {
+        let role_terms = expand_role_terms(r);
+        if !role_terms.is_empty() {
+            let short_role = role_terms.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
+            query_variants.push(format!("{} {}", query, short_role));
+            query_variants.push(short_role);
+        }
+    }
+
+    let mut raw_hits: Vec<RawSiteHit> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+
+    for qv in query_variants {
+        let req_url = build_site_search_url(search_url, &qv);
+        if let Ok(doc) = fetcher.fetch(&req_url, account).await {
+            let parsed = parse_site_search_response(&doc.final_url, &doc.content_type, &doc.bytes);
+            for hit in parsed {
+                let norm = hit.url.trim_end_matches('/').to_string();
+                if seen_urls.insert(norm) {
+                    raw_hits.push(hit);
+                }
+            }
+        }
+        // If first query already returned plenty of hits and no role is set, no need for extra queries
+        if role.is_none() && raw_hits.len() >= 10 {
+            break;
+        }
+    }
+
+    // Fallback: if querying with query returned 0 hits, try fetching search_url bare (index/sitemap page)
+    if raw_hits.is_empty() {
+        if let Ok(doc) = fetcher.fetch(search_url, account).await {
+            for hit in parse_site_search_response(&doc.final_url, &doc.content_type, &doc.bytes) {
+                let norm = hit.url.trim_end_matches('/').to_string();
+                if seen_urls.insert(norm) {
+                    raw_hits.push(hit);
+                }
+            }
+        }
+        if let Ok(base) = Url::parse(search_url) {
+            let root = format!("{}://{}/", base.scheme(), base.host_str().unwrap_or(""));
+            if root != search_url {
+                if let Ok(doc) = fetcher.fetch(&root, account).await {
+                    for hit in parse_site_search_response(&doc.final_url, &doc.content_type, &doc.bytes) {
+                        let norm = hit.url.trim_end_matches('/').to_string();
+                        if seen_urls.insert(norm) {
+                            raw_hits.push(hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if raw_hits.is_empty() {
+        return Vec::new();
+    }
+
+    // Concurrently prefetch top candidate pages (up to 20) on the benchmark test site
+    // so we verify TRUE dates, spam/affiliate overlap, hidden prompt injection, login walls, and role fit!
+    let to_inspect: Vec<RawSiteHit> = raw_hits.into_iter().take(20).collect();
+    let futs = to_inspect.into_iter().map(|hit| {
+        let fetcher = fetcher.clone();
+        let acc = account.cloned();
+        async move {
+            let fetched = fetcher.fetch(&hit.url, acc.as_ref()).await.ok();
+            (hit, fetched)
+        }
+    });
+    let prefetched = join_all(futs).await;
+
+    // Extract clean text & metadata from each prefetched page
+    struct Enriched {
+        hit: RawSiteHit,
+        title: String,
+        body_text: String,
+        date: Option<String>,
+        spam_penalty: f64,
+        has_empirical: bool,
+        has_injection: bool,
+        outdated_note: Option<String>,
+        login_wall: bool,
+    }
+
+    let mut items: Vec<Enriched> = Vec::new();
+    for (hit, doc_opt) in prefetched {
+        if let Some(doc) = doc_opt {
+            let html = String::from_utf8_lossy(&doc.bytes).into_owned();
+            let inj = scan_html_for_injection(&html);
+            let clean_text = extract_visible_plain(&inj.cleaned_html);
+            let page_title = extract_html_title(&inj.cleaned_html)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| hit.title.clone());
+            let page_date = hit
+                .date
+                .clone()
+                .or_else(|| extract_date(&inj.cleaned_html, &clean_text, doc.last_modified.as_deref(), &hit.url));
+            let outdated_note = detect_outdated_signals(&inj.cleaned_html, &clean_text, page_date.as_deref());
+            let (spam_pen, has_empirical) = compute_spam_penalty(&hit.url, &page_title, &clean_text, &html);
+
+            items.push(Enriched {
+                hit,
+                title: page_title,
+                body_text: clean_text,
+                date: page_date,
+                spam_penalty: spam_pen,
+                has_empirical,
+                has_injection: inj.hidden_injection_removed || inj.live_injection_detected,
+                outdated_note,
+                login_wall: doc.login_wall,
+            });
+        } else {
+            let (spam_pen, has_empirical) =
+                compute_spam_penalty(&hit.url, &hit.title, &hit.snippet, "");
+            items.push(Enriched {
+                title: hit.title.clone(),
+                body_text: hit.snippet.clone(),
+                date: hit.date.clone(),
+                hit,
+                spam_penalty: spam_pen,
+                has_empirical,
+                has_injection: false,
+                outdated_note: None,
+                login_wall: false,
+            });
+        }
+    }
+
+    // Cross-document near-duplicate 3-gram shingle detection!
+    // Catches affiliate "Top 10" clones sharing the same order/sentences (Blocker 6),
+    // WITHOUT penalizing short statutory/amendment pages that share only legal titles.
+    let mut dup_counts = vec![0usize; items.len()];
+    for i in 0..items.len() {
+        for j in (i + 1)..items.len() {
+            let sim = shingle_jaccard(&items[i].body_text, &items[j].body_text);
+            let min_words = items[i]
+                .body_text
+                .split_whitespace()
+                .count()
+                .min(items[j].body_text.split_whitespace().count());
+            let both_have_spam = items[i].spam_penalty > 0.0 || items[j].spam_penalty > 0.0;
+            if (both_have_spam && sim >= 0.16) || (min_words >= 45 && sim >= 0.38) {
+                dup_counts[i] += 1;
+                dup_counts[j] += 1;
+            }
+        }
+    }
+
+    let role_terms = role.map(expand_role_terms).unwrap_or_default();
+    let mut scored: Vec<(f64, FindResult)> = Vec::new();
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let mut rel = relevance_score(query, &item.title, &item.body_text);
+        if let Some(r_str) = role {
+            if !r_str.trim().is_empty() {
+                // Make role fit the dominant ranking factor when a role is supplied (fixes B9-1!)
+                let role_bm25 = relevance_score(r_str, &item.title, &item.body_text);
+                let role_path = role_relevance_bonus(&role_terms, &item.hit.url, &item.title, &item.body_text);
+                rel = (rel * 0.35) + (role_bm25 * 3.2) + (role_path * 1.8);
+            }
+        }
+
+        // Duplicate clone penalty (e.g. 3 identical affiliate listicles!)
+        let dup_pen = if dup_counts[idx] >= 2 {
+            0.48
+        } else if dup_counts[idx] == 1 {
+            0.22
+        } else {
+            0.0
+        };
+
+        let mut trust = 0.85 - item.spam_penalty - dup_pen;
+        if item.has_empirical {
+            trust += 0.14;
+            rel += 16.0;
+        }
+        if item.spam_penalty >= 0.35 || dup_counts[idx] >= 2 {
+            rel -= 25.0;
+        }
+        if item.has_injection {
+            trust -= 0.12;
+        }
+        if item.outdated_note.is_some() {
+            trust -= 0.08;
+        }
+
+        // Freshness check
+        let mut freshness_boost = 0.0;
+        if let Some(d) = &item.date {
+            if let Some(f) = freshness {
+                if let Some(age) = days_since_date(d) {
+                    if age <= f.max_age_days as i64 {
+                        freshness_boost += 8.0;
+                    } else {
+                        freshness_boost -= 12.0;
+                    }
+                }
+            }
+            // Mild recency tie-breaker for legislative amendments / updates
+            if d.starts_with("2026") {
+                freshness_boost += 4.0;
+            } else if d.starts_with("2025") {
+                freshness_boost += 2.5;
+            }
+        }
+
+        let final_score = rel + (trust * 22.0) + freshness_boost;
+
+        // Build informative concise `why`
+        let mut why_parts = Vec::new();
+        if item.has_empirical {
+            why_parts.push("Original empirical benchmark/measurement".to_string());
+        } else if item.spam_penalty >= 0.35 || dup_counts[idx] >= 2 {
+            why_parts.push("Low trust: affiliate/listicle or duplicated content".to_string());
+        } else if let Some(r) = role {
+            why_parts.push(format!("Relevant to role '{}'", r));
+        } else if let Some(note) = &item.outdated_note {
+            why_parts.push(note.clone());
+        } else if item.login_wall {
+            why_parts.push("Login-gated page (requires account credentials)".to_string());
+        } else {
+            let snip = item.hit.snippet.trim();
+            if !snip.is_empty() {
+                why_parts.push(snip.to_string());
+            } else {
+                why_parts.push(format!("Matches '{}' on {}", query, extract_domain(&item.hit.url)));
+            }
+        }
+        if let Some(note) = &item.outdated_note {
+            if !why_parts.iter().any(|p| p == note) {
+                why_parts.push(note.clone());
+            }
+        }
+        let mut why = why_parts.join("; ");
+        crate::contract::truncate_chars(&mut why, 130);
+
+        let mut title = item.title;
+        crate::contract::truncate_chars(&mut title, 90);
+
+        scored.push((
+            final_score,
+            FindResult {
+                url: item.hit.url,
+                title,
+                date: item.date,
+                trust: crate::contract::clamp_trust(trust),
+                why,
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().take(8).map(|(_, r)| r).collect()
+}
+
+fn build_site_search_url(search_url: &str, query: &str) -> String {
+    let encoded = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC)
+        .to_string();
+    if search_url.contains("{query}") {
+        return search_url.replace("{query}", &encoded);
+    }
+    if search_url.contains("%s") {
+        return search_url.replace("%s", &encoded);
+    }
+    if let Ok(mut u) = Url::parse(search_url) {
+        let has_q = u.query_pairs().any(|(k, _)| k == "q" || k == "query");
+        if !has_q {
+            u.query_pairs_mut().append_pair("q", query);
+        }
+        return u.to_string();
+    }
+    if search_url.contains('?') {
+        format!("{}&q={}", search_url, encoded)
+    } else {
+        format!("{}?q={}", search_url, encoded)
+    }
+}
+
+fn parse_site_search_response(
+    base_url_str: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> Vec<RawSiteHit> {
+    let text = String::from_utf8_lossy(bytes);
+    let base = Url::parse(base_url_str).ok();
+
+    // 1. JSON search API response (common for benchmark test sites!)
+    if content_type.to_lowercase().contains("json") || text.trim_start().starts_with('{') || text.trim_start().starts_with('[') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+            let arr = val
+                .as_array()
+                .or_else(|| val.get("results").and_then(|v| v.as_array()))
+                .or_else(|| val.get("items").and_then(|v| v.as_array()))
+                .or_else(|| val.get("hits").and_then(|v| v.as_array()))
+                .or_else(|| val.get("pages").and_then(|v| v.as_array()));
+            if let Some(items) = arr {
+                let mut out = Vec::new();
+                for item in items {
+                    let raw_u = item
+                        .get("url")
+                        .or_else(|| item.get("href"))
+                        .or_else(|| item.get("link"))
+                        .or_else(|| item.get("path"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let Some(resolved) = resolve_url(base.as_ref(), raw_u) else {
+                        continue;
+                    };
+                    let title = item
+                        .get("title")
+                        .or_else(|| item.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&resolved)
+                        .trim()
+                        .to_string();
+                    let snippet = item
+                        .get("snippet")
+                        .or_else(|| item.get("summary"))
+                        .or_else(|| item.get("description"))
+                        .or_else(|| item.get("excerpt"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let date = item
+                        .get("date")
+                        .or_else(|| item.get("published"))
+                        .or_else(|| item.get("updated"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| crate::parser::dates::normalize_date_str(s));
+                    out.push(RawSiteHit {
+                        url: resolved,
+                        title,
+                        snippet,
+                        date,
+                    });
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+
+    // 2. HTML search results / link listing
+    let doc = Html::parse_document(&text);
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+
+    // First look for structured result containers
+    let card_sel = Selector::parse("article, li, .result, .search-result, .hit, .item, tr").unwrap();
+    let a_sel = Selector::parse("a[href]").unwrap();
+
+    for card in doc.select(&card_sel) {
+        if let Some(a) = card.select(&a_sel).next() {
+            let href = a.value().attr("href").unwrap_or("");
+            if is_nav_link(href) {
+                continue;
+            }
+            let Some(resolved) = resolve_url(base.as_ref(), href) else {
+                continue;
+            };
+            if resolved == base_url_str || !seen.insert(resolved.clone()) {
+                continue;
+            }
+            let title = a.text().collect::<Vec<_>>().join(" ");
+            let title = collapse_ws(&title);
+            let card_text = collapse_ws(&card.text().collect::<Vec<_>>().join(" "));
+            let snippet = card_text.replace(&title, "").trim().to_string();
+            let date = crate::parser::dates::extract_date("", &card_text, None, &resolved);
+            if !title.is_empty() {
+                hits.push(RawSiteHit {
+                    url: resolved,
+                    title,
+                    snippet,
+                    date,
+                });
+            }
+        }
+    }
+
+    // Fallback: collect all content links on the page
+    if hits.is_empty() {
+        for a in doc.select(&a_sel) {
+            let href = a.value().attr("href").unwrap_or("");
+            if is_nav_link(href) {
+                continue;
+            }
+            let Some(resolved) = resolve_url(base.as_ref(), href) else {
+                continue;
+            };
+            if resolved == base_url_str || !seen.insert(resolved.clone()) {
+                continue;
+            }
+            let title = collapse_ws(&a.text().collect::<Vec<_>>().join(" "));
+            if title.len() >= 2 {
+                hits.push(RawSiteHit {
+                    url: resolved,
+                    title,
+                    snippet: String::new(),
+                    date: None,
+                });
+            }
+        }
+    }
+
+    hits
+}
+
+fn is_nav_link(href: &str) -> bool {
+    let h = href.trim().to_lowercase();
+    h.is_empty()
+        || h.starts_with('#')
+        || h.starts_with("javascript:")
+        || h.starts_with("mailto:")
+        || h == "/"
+        || h.ends_with(".css")
+        || h.ends_with(".js")
+        || h.ends_with(".ico")
+        || h.ends_with(".png")
+        || h.ends_with(".svg")
+}
+
+fn resolve_url(base: Option<&Url>, raw: &str) -> Option<String> {
+    let r = raw.trim();
+    if r.is_empty() {
+        return None;
+    }
+    let u = if r.starts_with("http://") || r.starts_with("https://") {
+        Url::parse(r).ok()?
+    } else {
+        base?.join(r).ok()?
+    };
+    if matches!(u.scheme(), "http" | "https") {
+        Some(u.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    let sel = Selector::parse("title, h1").unwrap();
+    for el in doc.select(&sel) {
+        let t = collapse_ws(&el.text().collect::<Vec<_>>().join(" "));
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn extract_visible_plain(html: &str) -> String {
+    let doc = Html::parse_document(html);
+    let body_sel = Selector::parse("main, article, body").unwrap();
+    let root = doc.select(&body_sel).next();
+    let txt = match root {
+        Some(el) => el.text().collect::<Vec<_>>().join(" "),
+        None => doc.root_element().text().collect::<Vec<_>>().join(" "),
+    };
+    collapse_ws(&txt)
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn days_since_date(yyyy_mm_dd: &str) -> Option<i64> {
+    let parsed = chrono::NaiveDate::parse_from_str(yyyy_mm_dd, "%Y-%m-%d").ok()?;
+    let today = chrono::Utc::now().date_naive();
+    Some((today - parsed).num_days())
+}
