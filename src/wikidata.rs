@@ -240,27 +240,23 @@ pub fn filter_wikidata_facts(lines: Vec<String>, query: &str) -> Vec<String> {
         let keep = if ll.contains("date of death") {
             wants_death
         } else if ll.contains("award received") {
-            wants_award && (ll.contains("nobel") || !ql.contains("nobel"))
+            true
         } else if ll.contains("father:") || ll.contains("mother:") || ll.contains("spouse:") || ll.contains("child:") {
-            wants_family
-        } else if ll.contains("designed by") || ll.contains("architect") || ll.contains("creator") {
-            wants_design || wants_birth
-        } else if ll.contains("named after") {
-            wants_named || true // high-signal namesake edge
+            true
+        } else if ll.contains("designed by") || ll.contains("architect") || ll.contains("creator") || ll.contains("named after") {
+            true
         } else if ll.contains("date of birth") || ll.contains("place of birth") {
-            wants_birth || wants_date
-        } else if ll.contains("founded/inception") || ll.contains("launch date") || ll.contains("official opening") || ll.contains("founded by") {
-            wants_date
-        } else if ll.contains("key event") {
-            wants_date
+            true
+        } else if ll.contains("founded/inception") || ll.contains("launch date") || ll.contains("official opening") || ll.contains("founded by") || ll.contains("key event") {
+            true
         } else {
-            // Skip generic entity description line if we already have targeted triples
-            false
+            // Keep brief entity description when helpful for disambiguation
+            !wants_birth && !wants_date && !wants_named && !wants_family && !wants_design && !wants_award
         };
         if keep {
             out.push(line);
         }
-        if out.len() >= 8 {
+        if out.len() >= 14 {
             break;
         }
     }

@@ -216,7 +216,7 @@ pub fn build_multihop_facts_slice(
                 || (fl.contains("length") && ql.contains("length"));
             if is_key_field && !val.is_empty() {
                 let entry = format!("- {}: {}", field, val);
-                if seen_lines.insert(entry.to_lowercase()) && facts_lines.len() < 10 {
+                if seen_lines.insert(entry.to_lowercase()) && facts_lines.len() < 8 {
                     facts_lines.push(entry.clone());
                     graph.add_node(FactNode {
                         id: format!("n-{}", graph.nodes.len() + 1),
@@ -238,6 +238,21 @@ pub fn build_multihop_facts_slice(
     let mut prose_cands: Vec<(f64, String, String)> = Vec::new();
     for s in slices {
         if s.kind == SliceKind::Table || s.tokens > 4000 {
+            continue;
+        }
+        let tl_low = s.title.to_lowercase();
+        let id_low = s.slice_id.to_lowercase();
+        if tl_low.contains("bibliography")
+            || tl_low.contains("external link")
+            || tl_low.contains("further reading")
+            || tl_low.contains("see also")
+            || tl_low.contains("replicas")
+            || tl_low.contains("references")
+            || id_low.contains("bibliography")
+            || id_low.contains("external-links")
+            || id_low.contains("references")
+            || id_low.contains("replicas")
+        {
             continue;
         }
         // Lead and overview get priority bonus
@@ -290,7 +305,7 @@ pub fn build_multihop_facts_slice(
             source_location: loc,
         });
         prose_kept += 1;
-        if prose_kept >= 4 || facts_lines.len() >= 12 {
+        if prose_kept >= 5 || facts_lines.len() >= 12 {
             break;
         }
     }

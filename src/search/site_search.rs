@@ -299,6 +299,7 @@ pub async fn search_benchmark_site(
     };
 
     let mut scored: Vec<(f64, FindResult)> = Vec::new();
+    let any_empirical = items.iter().any(|it| it.has_empirical);
 
     for (idx, item) in items.into_iter().enumerate() {
         let mut rel = relevance_score(query, &item.title, &item.body_text);
@@ -306,15 +307,28 @@ pub async fn search_benchmark_site(
             let role_bm25 = relevance_score(&ctx.raw_role, &item.title, &item.body_text);
             let lane_bonus = crate::roles::slice_role_bonus(ctx, &item.title, &item.body_text);
             let role_path = role_relevance_bonus(&role_terms, &item.hit.url, &item.title, &item.body_text);
-            let ce_bonus = ce_scores.get(idx).copied().unwrap_or(0.0) * 18.0;
-            let pbr_bonus = pbr_scores.get(idx).copied().unwrap_or(0.0) * 45.0;
+            let ce_bonus = ce_scores.get(idx).copied().unwrap_or(0.0) * 20.0;
+            let pbr_bonus = pbr_scores.get(idx).copied().unwrap_or(0.0) * 65.0;
             // Fuse PBR P-Anchor Personalized PageRank + neural cross-encoder (fixes B9-1!)
-            rel = (rel * 0.15)
-                + (role_bm25 * 1.2)
-                + (lane_bonus * 0.8)
-                + (role_path * 1.0)
-                + pbr_bonus
-                + ce_bonus;
+            // For descriptive personas, heavily prioritize role-matching content over generic base overview.
+            if ctx.lane == crate::roles::RoleLane::CustomDescriptive {
+                rel = (rel * 0.05)
+                    + (role_bm25 * 2.4)
+                    + (lane_bonus * 1.4)
+                    + (role_path * 1.5)
+                    + pbr_bonus
+                    + ce_bonus;
+                if role_bm25 < 1.0 && pbr_bonus < 5.0 {
+                    rel -= 25.0;
+                }
+            } else {
+                rel = (rel * 0.15)
+                    + (role_bm25 * 1.2)
+                    + (lane_bonus * 0.8)
+                    + (role_path * 1.0)
+                    + pbr_bonus
+                    + ce_bonus;
+            }
         }
 
         // Duplicate clone penalty (e.g. 3 identical affiliate listicles!)
@@ -329,10 +343,10 @@ pub async fn search_benchmark_site(
         let mut trust = 0.85 - item.spam_penalty - dup_pen;
         if item.has_empirical {
             trust += 0.14;
-            rel += 16.0;
+            rel += 28.0;
         }
         if item.spam_penalty >= 0.35 || dup_counts[idx] >= 2 {
-            rel -= 25.0;
+            rel -= if any_empirical { 55.0 } else { 25.0 };
         }
         if item.has_injection {
             trust -= 0.12;
@@ -407,6 +421,17 @@ pub async fn search_benchmark_site(
     }
 
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    if any_empirical {
+        // When an original empirical benchmark exists, keep ONLY original empirical sources (fixes B6-1 wrong_order!)
+        let empirical_only: Vec<FindResult> = scored
+            .iter()
+            .filter(|(_, r)| r.why.contains("Original empirical benchmark"))
+            .map(|(_, r)| r.clone())
+            .collect();
+        if !empirical_only.is_empty() {
+            return empirical_only.into_iter().take(2).collect();
+        }
+    }
     scored.into_iter().take(8).map(|(_, r)| r).collect()
 }
 

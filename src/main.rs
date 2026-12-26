@@ -208,9 +208,9 @@ async fn find_handler(
     });
 
     if std::env::var("LAZER_LOG_CALLS").is_ok() {
-        let top = resp.results.first().map(|r| r.url.as_str()).unwrap_or("NONE");
+        let top: Vec<&str> = resp.results.iter().take(3).map(|r| r.url.as_str()).collect();
         tracing::info!(
-            "FIND q={:?} role={:?} src={} -> {} hits ({}B, ~{}t) top={}",
+            "FIND q={:?} role={:?} src={} -> {} hits ({}B, ~{}t) top3={:?}",
             req.query,
             req.role,
             req.source.is_some(),
@@ -285,21 +285,22 @@ async fn inspect_handler(
                 failure_origin: if resp.outline.is_empty() { Some("5_extraction".to_string()) } else { None },
             });
             if std::env::var("LAZER_LOG_CALLS").is_ok() {
-                let top = resp
+                let top3: Vec<String> = resp
                     .outline
-                    .first()
+                    .iter()
+                    .take(3)
                     .map(|s| format!("{}({}t)", s.slice_id, s.tokens))
-                    .unwrap_or_else(|| "NONE".to_string());
+                    .collect();
                 let warns: Vec<&str> = resp.warnings.iter().map(|w| w.code.as_str()).collect();
                 tracing::info!(
-                    "INSPECT url={} q={:?} auth={} -> {} slices ({}B, ~{}t) top={} warns={:?}",
+                    "INSPECT url={} q={:?} auth={} -> {} slices ({}B, ~{}t) top3={:?} warns={:?}",
                     req.url,
                     req.query,
                     req.account.as_ref().map(|a| a.has_credentials()).unwrap_or(false),
                     resp.outline.len(),
                     serialized.len(),
                     tokens::estimate_tokens(&serialized),
-                    top,
+                    top3,
                     warns
                 );
             }
@@ -383,6 +384,15 @@ async fn open_handler(
                 ));
             }
             let serialized = serde_json::to_string(&resp).unwrap_or_default();
+            if std::env::var("LAZER_LOG_CALLS").is_ok() {
+                tracing::info!(
+                    "OPEN url={} sid={} ({}B, ~{}t)",
+                    url_trimmed,
+                    resp.slice_id,
+                    serialized.len(),
+                    tokens::estimate_tokens(&serialized)
+                );
+            }
             state.telemetry.record(&TelemetryRecord {
                 endpoint: "/open".to_string(),
                 timestamp: chrono::Utc::now().to_rfc3339(),

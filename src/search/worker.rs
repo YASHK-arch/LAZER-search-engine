@@ -102,6 +102,12 @@ impl SearchWorker {
 
     async fn call<T: Serialize>(&self, payload: &T, timeout_secs: u64) -> Result<serde_json::Value> {
         let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % self.procs.len();
+        let req_id = self.rr.fetch_add(1, Ordering::Relaxed);
+        let mut req_val = serde_json::to_value(payload)?;
+        if let Some(obj) = req_val.as_object_mut() {
+            obj.insert("id".to_string(), serde_json::json!(req_id));
+        }
+        let line = serde_json::to_string(&req_val)? + "\n";
         let mut guard = self.procs[idx].lock().await;
 
         for attempt in 0..2 {
@@ -109,18 +115,21 @@ impl SearchWorker {
                 *guard = Some(self.spawn()?);
             }
             let proc = guard.as_mut().unwrap();
-            let line = serde_json::to_string(payload)? + "\n";
 
             let res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
                 proc.stdin.write_all(line.as_bytes()).await?;
                 proc.stdin.flush().await?;
-                let mut resp_line = String::new();
-                let n = proc.stdout.read_line(&mut resp_line).await?;
-                if n == 0 {
-                    return Err(anyhow!("worker EOF"));
+                loop {
+                    let mut resp_line = String::new();
+                    let n = proc.stdout.read_line(&mut resp_line).await?;
+                    if n == 0 {
+                        return Err(anyhow!("worker EOF"));
+                    }
+                    let val: serde_json::Value = serde_json::from_str(&resp_line)?;
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(req_id) || val.get("id").is_none() {
+                        return Ok(val);
+                    }
                 }
-                let val: serde_json::Value = serde_json::from_str(&resp_line)?;
-                Ok(val)
             })
             .await;
 
@@ -134,7 +143,9 @@ impl SearchWorker {
                 }
                 Err(_) => {
                     *guard = None;
-                    return Err(anyhow!("worker call timed out after {timeout_secs}s"));
+                    if attempt == 1 {
+                        return Err(anyhow!("worker call timed out after {timeout_secs}s"));
+                    }
                 }
             }
         }
@@ -160,7 +171,7 @@ impl SearchWorker {
             "timelimit": timelimit,
             "backends": ["yahoo", "bing", "auto"],
         });
-        let val = self.call(&req, 12).await?;
+        let val = self.call(&req, 8).await?;
         if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             return Err(anyhow!(
                 "worker search error: {}",
@@ -177,7 +188,7 @@ impl SearchWorker {
             "op": "fetch",
             "url": url,
         });
-        let val = self.call(&req, 14).await?;
+        let val = self.call(&req, 24).await?;
         if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             return Err(anyhow!(
                 "worker fetch error: {}",
@@ -193,7 +204,7 @@ impl SearchWorker {
             "pdf_b64": pdf_b64,
             "max_pages": max_pages,
         });
-        let val = self.call(&req, 15).await?;
+        let val = self.call(&req, 35).await?;
         if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             return Err(anyhow!(
                 "worker pdf error: {}",

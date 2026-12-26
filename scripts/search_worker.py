@@ -45,9 +45,9 @@ def _get_primp():
         import primp
         # Support both primp 0.x (impersonate="chrome_131") and primp 2.x (default/chrome)
         for kwargs in (
-            {"impersonate": "chrome", "follow_redirects": True, "timeout": 14},
-            {"follow_redirects": True, "timeout": 14},
-            {"impersonate": "chrome_131", "follow_redirects": True, "timeout": 14},
+            {"impersonate": "chrome", "follow_redirects": True, "timeout": 22},
+            {"follow_redirects": True, "timeout": 22},
+            {"impersonate": "chrome_131", "follow_redirects": True, "timeout": 22},
         ):
             try:
                 _PRIMP_CLIENT = primp.Client(**kwargs)

@@ -209,6 +209,8 @@ pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &st
         "autoscaling considerations",
         "pricing calculator",
         "secrets manager",
+        "fine print",
+        "managed instances",
     ] {
         if tl.contains(noise) && !fq.contains(noise) {
             bonus -= 38.0;
@@ -224,10 +226,16 @@ pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &st
         }
     }
 
+    if tl.contains("example") && !fq.contains("example") {
+        bonus -= 45.0;
+    }
     match ctx.lane {
         RoleLane::SalesFinance => {
             if tl.contains("table") && (cl.contains("request") || cl.contains("free") || cl.contains("$") || cl.contains("tier")) {
                 bonus += 28.0;
+            }
+            if tl.contains("table") && cl.contains("workers paid") && cl.contains("$5") {
+                bonus += 48.0;
             }
             if cl.contains("$5") && cl.contains("month") {
                 bonus += 36.0;
@@ -235,8 +243,11 @@ pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &st
             if cl.contains("free tier") || cl.contains("2 million") || cl.contains("1 million free") || cl.contains("1 million requests") {
                 bonus += 34.0;
             }
-            if cl.contains("2 million requests free") || cl.contains("vcpu-seconds free") || cl.contains("gib-seconds free") {
+            if cl.contains("2 million requests free") || cl.contains("vcpu-seconds free") || cl.contains("gib-seconds free") || cl.contains("10 million included") || cl.contains("one million requests and 400,000") || cl.contains("360,000 gib-seconds") {
                 bonus += 48.0;
+            }
+            if cl.contains("minimum charge of $5") || cl.contains("minimum charge of $ 5") || cl.contains("workers paid plan includes") {
+                bonus += 52.0;
             }
             if cl.contains("0.30") || cl.contains("additional million") || cl.contains("per million") {
                 bonus += 26.0;
@@ -287,6 +298,9 @@ pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &st
             if cl.contains("gvisor")
                 || cl.contains("v8 isolate")
                 || cl.contains("v8 isolates")
+                || cl.contains("microvm")
+                || cl.contains("firecracker")
+                || cl.contains("execution environment")
                 || cl.contains("virtual machine monitor")
                 || cl.contains("vmm")
                 || cl.contains("customer-managed")

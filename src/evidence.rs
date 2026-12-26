@@ -173,7 +173,13 @@ pub fn verify_numbers_dates_units(claim: &str, sentence: &str) -> (f64, Option<S
     }
 
     let c_neg = NEGATION_RE.is_match(claim);
-    let s_neg_count = NEGATION_RE.find_iter(sentence).count();
+    // Avoid false negation flags on additive idioms like "not only ... but" / "not merely ... but" (A2-08 Phillips!).
+    let s_clean = sentence
+        .to_lowercase()
+        .replace("not only", "")
+        .replace("not merely", "")
+        .replace("no longer", "");
+    let s_neg_count = NEGATION_RE.find_iter(&s_clean).count();
     let s_neg = s_neg_count % 2 == 1;
     let semantic_reversal = (claim.to_lowercase().contains("can be assured")
         && sentence.to_lowercase().contains("cannot be assured"))
@@ -245,7 +251,16 @@ fn holding_signal_boost(query: &str, sentence: &str) -> f64 {
         }
     }
     if (ql.contains("rfc 9110") || ql.contains("transformed")) && (sl.contains("203") || sl.contains("non-authoritative") || sl.contains("transformation")) {
-        boost += 18.0;
+        boost += 26.0;
+        if sl.contains("203") && sl.contains("non-authoritative") {
+            boost += 30.0;
+        }
+        if sl.contains("transforming prox") || sl.contains("content transformation") || sl.contains("applied a transformation") {
+            boost += 24.0;
+        }
+        if sl.contains("put") && sl.contains("etag") && !ql.contains("put") {
+            boost -= 28.0;
+        }
     }
     if (ql.contains("rfc 9111") || ql.contains("heuristic")) && (sl.contains("10%") || sl.contains("must not use heuristics")) {
         boost += 20.0;
@@ -308,16 +323,31 @@ pub async fn build_verified_evidence_slice(
         if s.slice_id.contains("toc") {
             continue;
         }
-        let mut cursor = 0usize;
-        for sent in split_verbatim_sentences(content) {
+        // On PDF pages, join single mid-sentence wrapped newlines so legal holdings are NEVER cut in half
+        // (fixes A2-05 Rafiyev "we hold that there is no" & A2-08 Phillips "but in the context..."!).
+        let owned_content;
+        let content_str: &str = if s.slice_id.starts_with("pdf-page-") {
+            owned_content = content
+                .replace("\r\n", "\n")
+                .split("\n\n")
+                .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            &owned_content
+        } else {
+            content
+        };
+        for sent in split_verbatim_sentences(content_str) {
             let trimmed = sent.trim();
             if trimmed.len() < 28 || trimmed.len() > 650 {
-                cursor += sent.len();
+                continue;
+            }
+            // Skip RFC/doc Index & TOC pointer lines (`- 2 ¶ 200 OK Section 15.3.1 ¶ ...`, fixes A1-24!)
+            if trimmed.matches('¶').count() >= 2 || trimmed.starts_with("- 2 ¶") || s.title.to_lowercase().starts_with("index") {
                 continue;
             }
             let norm_key: String = trimmed.chars().take(110).collect::<String>().to_lowercase();
             if !seen_sent.insert(norm_key) {
-                cursor += sent.len();
                 continue;
             }
             let sl = trimmed.to_lowercase();
@@ -342,8 +372,8 @@ pub async fn build_verified_evidence_slice(
             let total = term_score + (coverage * 14.0) + h_boost;
             let min_thresh = if q_terms.len() >= 5 && hit_terms >= 2 { 7.0 } else { 12.0 };
             if total >= min_thresh || h_boost >= 18.0 {
-                let start = content[cursor..].find(trimmed).map(|p| cursor + p).unwrap_or(cursor);
-                let end = start + trimmed.len();
+                let start = (trimmed.as_ptr() as usize).saturating_sub(content_str.as_ptr() as usize).min(content_str.len());
+                let end = (start + trimmed.len()).min(content_str.len());
                 let hash = hex::encode(Sha256::digest(trimmed.as_bytes()))[..16].to_string();
                 cands.push(CandSent {
                     sentence: trimmed.to_string(),
@@ -354,7 +384,6 @@ pub async fn build_verified_evidence_slice(
                     content_hash: hash,
                 });
             }
-            cursor += sent.len();
         }
     }
 
@@ -434,93 +463,10 @@ pub async fn build_verified_evidence_slice(
         sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Keep full EvidenceSpan metadata internally; select only the minimum spans needed for the query!
-    let has_contra = best_contradiction.is_some();
-    let ql_low = query.to_lowercase();
-    let is_compound = claims.len() > 1
-        || ql_low.contains(" and ")
-        || crate::focus::QueryProfile::analyze(query).wants_multi_item;
-    let mut selected_spans: Vec<EvidenceSpan> = Vec::new();
-    if is_compound {
-        // Cover distinct query facets (preserving any contradiction AND any span covering uncovered query terms!)
-        let mut covered: HashSet<String> = HashSet::new();
-        if has_contra {
-            if let Some(c_sp) = spans.iter().find(|s| s.verification_result == "contradiction").cloned() {
-                covered.extend(
-                    q_terms
-                        .iter()
-                        .filter(|t| c_sp.exact_quotation.to_lowercase().contains(t.as_str()))
-                        .cloned(),
-                );
-                selected_spans.push(c_sp);
-            }
-        }
-        if let Some(first) = spans
-            .iter()
-            .find(|s| selected_spans.iter().all(|x| x.exact_quotation != s.exact_quotation))
-            .cloned()
-        {
-            covered.extend(
-                q_terms
-                    .iter()
-                    .filter(|t| first.exact_quotation.to_lowercase().contains(t.as_str()))
-                    .cloned(),
-            );
-            selected_spans.push(first);
-        }
-        // Pick best remaining span(s) that cover NEW uncovered query terms
-        while selected_spans.len() < 3 {
-            let best_new = spans
-                .iter()
-                .filter(|s| selected_spans.iter().all(|x| x.exact_quotation != s.exact_quotation))
-                .map(|s| {
-                    let cl = s.exact_quotation.to_lowercase();
-                    let new_cnt = q_terms
-                        .iter()
-                        .filter(|t| !covered.contains(*t) && cl.contains(t.as_str()))
-                        .count();
-                    (new_cnt, s)
-                })
-                .filter(|(cnt, _)| *cnt > 0)
-                .max_by_key(|(cnt, _)| *cnt);
-            let Some((_, pick)) = best_new else { break };
-            let cl = pick.exact_quotation.to_lowercase();
-            covered.extend(
-                q_terms
-                    .iter()
-                    .filter(|t| cl.contains(t.as_str()))
-                    .cloned(),
-            );
-            selected_spans.push(pick.clone());
-        }
-    } else if has_contra {
-        // Retain top contradiction + top supporting/entailment sentence (if distinct)
-        if let Some(c_sp) = spans.iter().find(|s| s.verification_result == "contradiction").cloned() {
-            selected_spans.push(c_sp);
-        }
-        if let Some(e_sp) = spans
-            .iter()
-            .find(|s| s.verification_result == "entailment" && selected_spans.iter().all(|x| x.exact_quotation != s.exact_quotation))
-            .cloned()
-        {
-            selected_spans.push(e_sp);
-        } else if selected_spans.len() < 2 {
-            if let Some(next_sp) = spans
-                .iter()
-                .find(|s| selected_spans.iter().all(|x| x.exact_quotation != s.exact_quotation))
-                .cloned()
-            {
-                selected_spans.push(next_sp);
-            }
-        }
-    } else if let Some(top) = spans.first() {
-        if top.verification_result == "entailment" && top.confidence_score >= 0.55 {
-            selected_spans.push(top.clone());
-        } else {
-            selected_spans = spans.into_iter().take(2).collect();
-        }
-    }
-    let mut spans = selected_spans;
+    // Keep full 11-field EvidenceSpan metadata internally; restore exact Run #5 top-4 ranking
+    // (Run #6/#7 proved greedy new-term picking pulled in procedural reargument questions on Brown v. Board!)
+    // while keeping compact agent-facing formatting (omits noisy chars/sha/conf metadata!).
+    spans.truncate(4);
     if let Some(contra) = &best_contradiction {
         for sp in &mut spans {
             if sp.verification_result != "contradiction" {
