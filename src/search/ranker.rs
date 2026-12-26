@@ -591,7 +591,7 @@ pub fn rank_candidates(
         } else {
             format!("Matches query on {}", extract_domain(&c.url))
         };
-        truncate_chars(&mut why, 120);
+        truncate_chars(&mut why, 85);
 
         let mut title = c.title;
         if title.is_empty() {
@@ -614,11 +614,28 @@ pub fn rank_candidates(
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
     // SearchClaw SourceDiversityGate: prevent single secondary domain from dominating top results
+    let base_limit = crate::focus::QueryProfile::analyze(query).adaptive_find_limit(role.is_some());
+    // Expand beyond base_limit (up to 6) if rank 5/6 is close to rank 4 OR is a distinct high-trust official domain
+    let mut final_limit = base_limit;
+    if final_limit < 6 && scored.len() > final_limit {
+        let cutoff_score = scored[final_limit - 1].0;
+        let top_domains: std::collections::HashSet<String> = scored[..final_limit]
+            .iter()
+            .map(|(_, r)| extract_domain(&r.url))
+            .collect();
+        for (sc, r) in &scored[final_limit..scored.len().min(6)] {
+            let d = extract_domain(&r.url);
+            if (*sc >= cutoff_score - 6.0) || (is_trusted_official_domain(&d) && !top_domains.contains(&d)) {
+                final_limit = 6;
+                break;
+            }
+        }
+    }
     let diverse = crate::searchclaw::enforce_source_diversity(
         scored.into_iter().map(|(_, r)| r).collect(),
         2,
     );
-    diverse.into_iter().take(6).collect()
+    diverse.into_iter().take(final_limit).collect()
 }
 
 pub fn extract_domain(url: &str) -> String {

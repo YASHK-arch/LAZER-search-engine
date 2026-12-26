@@ -51,6 +51,7 @@ pub struct EngineCache {
     slices: DashMap<(String, String), Timed<StoredSlice>>,
     auth_cookies: DashMap<String, Timed<String>>,
     url_roles: DashMap<String, Timed<RoleContext>>,
+    slice_queries: DashMap<(String, String), Timed<String>>,
     wikidata: DashMap<String, Timed<Vec<String>>>,
     peps_json: DashMap<String, Timed<String>>,
     sec_tickers: DashMap<String, Timed<String>>,
@@ -67,10 +68,18 @@ impl EngineCache {
             slices: DashMap::new(),
             auth_cookies: DashMap::new(),
             url_roles: DashMap::new(),
+            slice_queries: DashMap::new(),
             wikidata: DashMap::new(),
             peps_json: DashMap::new(),
             sec_tickers: DashMap::new(),
         }
+    }
+
+    pub fn has_search(&self, key: &str) -> bool {
+        self.searches
+            .get(key)
+            .map(|e| e.inserted.elapsed() < self.search_ttl)
+            .unwrap_or(false)
     }
 
     pub fn get_search(&self, key: &str) -> Option<Vec<FindResult>> {
@@ -119,6 +128,13 @@ impl EngineCache {
         );
     }
 
+    pub fn has_parsed(&self, key: &str) -> bool {
+        self.parsed
+            .get(key)
+            .map(|e| e.inserted.elapsed() < self.doc_ttl)
+            .unwrap_or(false)
+    }
+
     pub fn get_parsed(&self, key: &str) -> Option<ParsedDoc> {
         self.parsed.get(key).and_then(|e| {
             if e.inserted.elapsed() < self.doc_ttl {
@@ -140,6 +156,13 @@ impl EngineCache {
                 inserted: Instant::now(),
             },
         );
+    }
+
+    pub fn has_slice(&self, url_key: &str, slice_id: &str) -> bool {
+        self.slices
+            .get(&(url_key.to_string(), slice_id.to_string()))
+            .map(|e| e.inserted.elapsed() < self.doc_ttl)
+            .unwrap_or(false)
     }
 
     pub fn get_slice(&self, url_key: &str, slice_id: &str) -> Option<StoredSlice> {
@@ -165,6 +188,31 @@ impl EngineCache {
                 inserted: Instant::now(),
             },
         );
+    }
+
+    pub fn record_slice_query(&self, url_key: &str, slice_id: &str, query_hash: String) {
+        if self.slice_queries.len() > 20_000 {
+            self.slice_queries.clear();
+        }
+        self.slice_queries.insert(
+            (url_key.to_string(), slice_id.to_string()),
+            Timed {
+                value: query_hash,
+                inserted: Instant::now(),
+            },
+        );
+    }
+
+    pub fn get_slice_query(&self, url_key: &str, slice_id: &str) -> Option<String> {
+        self.slice_queries
+            .get(&(url_key.to_string(), slice_id.to_string()))
+            .and_then(|e| {
+                if e.inserted.elapsed() < self.doc_ttl {
+                    Some(e.value.clone())
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn get_auth_cookie(&self, key: &str) -> Option<String> {

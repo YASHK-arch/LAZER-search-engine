@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-/// Fast, realistic BPE-like token count approximation (~1 token per 4 chars / word pieces).
+/// Fast HEURISTIC BPE-like token count approximation (NOT an exact BPE tokenizer!).
+/// Averages `words * 1.32` and `chars / 4.0`. Always report exact `serialized_bytes`
+/// and `serialized_chars` separately from this approximation.
 pub fn estimate_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;

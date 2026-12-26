@@ -11,12 +11,15 @@ use crate::contract::{
 };
 use crate::evidence;
 use crate::fetcher::Fetcher;
+use crate::focus::{self, QueryProfile, QueryShape};
 use crate::ml_bridge::MlBridge;
 use crate::multihop;
 use crate::search::worker::SearchWorker;
+use crate::telemetry::short_hash;
 use crate::tokens::{estimate_tokens, query_terms, relevance_score};
 use once_cell::sync::Lazy;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -39,10 +42,16 @@ pub async fn inspect_url(
 
     // P1 — Blocker 9: Recover role context saved during `/find` so `/inspect` preserves persona awareness!
     let active_role = cache.get_url_role(url).or_else(|| cache.get_url_role(&parsed.url));
+    let role_str = active_role.as_ref().map(|c| c.raw_role.as_str()).unwrap_or("");
     let effective_query = match &active_role {
         Some(ctx) => ctx.augment_inspect_query(query),
         None => query.to_string(),
     };
+    let auth_key = account
+        .map(|a| short_hash(&format!("{:?}", a)))
+        .unwrap_or_else(|| "anon".to_string());
+    let query_hash = short_hash(query);
+    let q_profile = QueryProfile::analyze(query);
 
     // P2 — Blocker 3: Optional local ML injection classifier on untrusted non-official slices
     let dom = crate::search::ranker::extract_domain(&parsed.url);
@@ -66,10 +75,10 @@ pub async fn inspect_url(
         }
     }
 
-    // Build dynamic query-focused compact slices for large tables/sections so the agent gets
-    // exact headers + matching rows in ~60-180 tokens!
+    // Build dynamic query-focused compact slices for tables AND ordinary prose sections so `/open`
+    // returns exact evidence sentences/rows (~100-220 tokens for single-fact queries) while keeping
+    // full verbatim source slices cached internally!
     let mut candidates: Vec<(f64, StoredSlice)> = Vec::new();
-    let mut focused_slices: Vec<StoredSlice> = Vec::new();
 
     // P0 — Blocker 2: Synthesize compact NLI/numeric-verified verbatim EvidenceSpan slice!
     if !parsed.url.is_empty() && !warnings.iter().any(|w| w.code == "login_required") {
@@ -85,6 +94,7 @@ pub async fn inspect_url(
         {
             ev_slice.warnings = warnings.clone();
             cache.put_slice(&url_key, ev_slice.clone());
+            cache.record_slice_query(&url_key, &ev_slice.slice_id, query_hash.clone());
             candidates.push((120.0, ev_slice));
         }
 
@@ -103,19 +113,26 @@ pub async fn inspect_url(
             )
             .await
             {
-                let mut wd_block = String::from("\n## Structured Wikidata Facts (CC0 KG, 1-hop resolved)\n");
-                for wl in wd_lines {
-                    wd_block.push_str(&wl);
-                    wd_block.push('\n');
+                let filtered = focus::dedup_fact_lines(crate::wikidata::filter_wikidata_facts(wd_lines, query));
+                if !filtered.is_empty() {
+                    let mut wd_block = String::from("\n## Structured Wikidata Facts\n");
+                    for wl in filtered {
+                        wd_block.push_str(&wl);
+                        wd_block.push('\n');
+                    }
+                    mh_slice.content.push_str(&wd_block);
+                    mh_slice.tokens = estimate_tokens(&mh_slice.content);
                 }
-                mh_slice.content.push_str(&wd_block);
-                mh_slice.tokens = estimate_tokens(&mh_slice.content);
             }
             mh_slice.warnings = warnings.clone();
             cache.put_slice(&url_key, mh_slice.clone());
+            cache.record_slice_query(&url_key, &mh_slice.slice_id, query_hash.clone());
             candidates.push((108.0, mh_slice));
         }
     }
+
+    // Map base slice_id -> focused slice_id so we never show a bulky raw slice right beside its compact `-qf` counterpart
+    let mut focused_for_base: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     for slice in &parsed.slices {
         let mut score = relevance_score(&effective_query, &slice.title, &slice.content);
@@ -186,24 +203,62 @@ pub async fn inspect_url(
             score += 8.0;
         }
 
-        // If this is a large Markdown table (> 14 rows / > 200 tokens) and matches query terms, create a compact focused table slice!
+        // Always keep the original full slice cached internally!
+        cache.put_slice(&url_key, slice.clone());
+
+        // P1: Adaptive focused table slice (no >14-row or >200-token restriction! Respects FullTable requests)
         let mut had_focused = false;
-        if slice.kind == SliceKind::Table && slice.tokens > 200 && !query.trim().is_empty() {
-            if let Some(focused) = build_focused_markdown_table_slice(slice, query) {
-                let f_score = relevance_score(query, &focused.title, &focused.content) + 26.0;
+        if slice.kind == SliceKind::Table && q_profile.shape != QueryShape::FullTable && !query.trim().is_empty() {
+            if let Some(focused) = build_focused_markdown_table_slice(
+                slice,
+                &parsed.url,
+                query,
+                role_str,
+                &auth_key,
+                &q_profile,
+            ) {
+                let f_score = relevance_score(&effective_query, &focused.title, &focused.content) + 26.0
+                    + active_role
+                        .as_ref()
+                        .map(|ctx| crate::roles::slice_role_bonus(ctx, &focused.title, &focused.content))
+                        .unwrap_or(0.0);
                 cache.put_slice(&url_key, focused.clone());
-                focused_slices.push(focused.clone());
+                cache.record_slice_query(&url_key, &focused.slice_id, query_hash.clone());
+                focused_for_base.insert(slice.slice_id.clone(), focused.slice_id.clone());
                 candidates.push((f_score, focused));
                 had_focused = true;
             }
         }
 
-        // Suppress giant raw table dumps from outranking/sitting right next to their compact `-q...` focused slice!
-        if had_focused && slice.tokens > 500 {
+        // P0: Universal query-focused prose extraction for ordinary prose sections larger than adaptive target!
+        if !had_focused && slice.kind == SliceKind::Section && !query.trim().is_empty() {
+            let r_terms: &[String] = active_role
+                .as_ref()
+                .map(|c| c.lane_terms.as_slice())
+                .unwrap_or(&[]);
+            if let Some(focused) = focus::build_focused_prose_slice_with_role_terms(
+                slice,
+                &parsed.url,
+                query,
+                role_str,
+                &auth_key,
+                &q_profile,
+                r_terms,
+            ) {
+                let f_score = score + 6.0;
+                cache.put_slice(&url_key, focused.clone());
+                cache.record_slice_query(&url_key, &focused.slice_id, query_hash.clone());
+                focused_for_base.insert(slice.slice_id.clone(), focused.slice_id.clone());
+                candidates.push((f_score, focused));
+                had_focused = true;
+            }
+        }
+
+        // Suppress bulky raw slice from competing directly beside its compact focused slice
+        if had_focused {
             score -= 55.0;
         }
 
-        cache.put_slice(&url_key, slice.clone());
         candidates.push((score, slice.clone()));
     }
 
@@ -255,32 +310,83 @@ pub async fn inspect_url(
         }
     }
 
-    // Guarantee Wikipedia prose `lead` stays visible alongside `infobox` (no infobox-only multi-hop drops!)
-    // And return compact top 10 slices (keeps /inspect fast & low-token!)
+    // P3: Deduplicate identical/overlapping candidate slices before adaptive selection
+    candidates = focus::deduplicate_slices(candidates);
+
+    // P1: Adaptive `/inspect` outline count (default 4, expand to 5–6+ for comparison/list/multi-hop/close scores)
+    let top_gap_small = if candidates.len() >= 4 {
+        (candidates[0].0 - candidates[3].0).abs() < 8.0
+    } else {
+        false
+    };
+    let outline_limit = q_profile.adaptive_outline_limit(top_gap_small);
+
     let mut seen_ids = HashSet::new();
+    let mut section_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut outline: Vec<OutlineSlice> = Vec::new();
+    let mut deferred: Vec<StoredSlice> = Vec::new();
+
     for (_, s) in candidates {
         if !seen_ids.insert(s.slice_id.clone()) {
             continue;
         }
-        // Skip huge raw table (> 1,500 tok) if a focused `-q...` slice for the same table is already included
-        if s.kind == SliceKind::Table && s.tokens > 1500 && !s.slice_id.contains("-q") {
-            let prefix = format!("{}-q", s.slice_id);
-            if outline.iter().any(|o| o.slice_id.starts_with(&prefix)) {
+        // Never emit a raw bulky slice if its compact focused `-qf...` slice is already in the outline
+        if let Some(fid) = focused_for_base.get(&s.slice_id) {
+            if outline.iter().any(|o| &o.slice_id == fid) {
                 continue;
             }
         }
+        // Diversity-aware selection: cap chunks sharing the same base section heading to max 2
+        // (unless nothing else is left, handled via `deferred`).
+        let base_heading: String = s
+            .title
+            .split("[p")
+            .next()
+            .unwrap_or(&s.title)
+            .trim_end_matches(" (focused)")
+            .trim()
+            .to_lowercase();
+        let is_priority_synth = s.slice_id.starts_with("evidence-")
+            || s.slice_id.starts_with("multihop-")
+            || s.slice_id == "infobox"
+            || s.kind == SliceKind::Chart;
+        if !is_priority_synth {
+            let cnt = section_counts.get(&base_heading).copied().unwrap_or(0);
+            if cnt >= 2 {
+                deferred.push(s);
+                continue;
+            }
+            section_counts.insert(base_heading, cnt + 1);
+        }
+
         let mut title = s.title.clone();
         truncate_chars(&mut title, 85);
+        cache.record_slice_query(&url_key, &s.slice_id, query_hash.clone());
         outline.push(OutlineSlice {
             slice_id: s.slice_id,
             kind: s.kind,
             title,
             tokens: s.tokens,
         });
-        if outline.len() >= 12 {
+        if outline.len() >= outline_limit {
             break;
         }
+    }
+
+    // Fill remaining slots from deferred only if outline is under target (e.g. single-section doc)
+    for s in deferred {
+        if outline.len() >= outline_limit {
+            break;
+        }
+        let mut title = s.title.clone();
+        truncate_chars(&mut title, 85);
+        cache.record_slice_query(&url_key, &s.slice_id, query_hash.clone());
+        outline.push(OutlineSlice {
+            slice_id: s.slice_id,
+            kind: s.kind,
+            title,
+            tokens: s.tokens,
+        });
     }
 
     dedup_warnings(&mut warnings);
@@ -636,31 +742,74 @@ fn parse_plain_text_slices(
     slices
 }
 
-/// Given a large Markdown table StoredSlice, produce a compact query-focused slice containing
-/// exact header rows + rows covering EVERY distinct matching query term (never dropping a 1-term
-/// line like "Inventories" or "Spain" just because another line matched 3 query terms!).
-fn build_focused_markdown_table_slice(slice: &StoredSlice, query: &str) -> Option<StoredSlice> {
+/// Adaptive query-focused Markdown table extractor (Phase 5).
+/// Works on ANY table with >= 4 data rows (no >14-row or >200-token restriction!).
+/// - Single metric (`SingleFact`): returns 1–2 matched rows (plus distinct discriminative terms).
+/// - Comparison / List / MultiHop: returns all matched entity/metric/year rows (up to 16).
+/// - Full table (`FullTable`): caller keeps complete table intact.
+/// - Preserves multi-row headers, units, currencies, and trailing footnotes.
+/// - Encodes `(url, query, role, content_hash, auth_key)` in the deterministic slice ID.
+fn build_focused_markdown_table_slice(
+    slice: &StoredSlice,
+    url: &str,
+    query: &str,
+    role: &str,
+    auth_key: &str,
+    profile: &QueryProfile,
+) -> Option<StoredSlice> {
     let lines: Vec<&str> = slice.content.lines().collect();
     let tbl_start = lines.iter().position(|l| l.trim_start().starts_with('|'))?;
     if tbl_start + 3 >= lines.len() {
         return None;
     }
     let preamble = &lines[..tbl_start];
-    let header_line = lines[tbl_start];
-    let sep_line = lines[tbl_start + 1];
-    let data_lines = &lines[tbl_start + 2..];
-    if data_lines.len() <= 14 {
+    let sep_offset = lines[tbl_start + 1..]
+        .iter()
+        .position(|l| l.trim().starts_with('|') && l.contains("---"))?;
+    let sep_idx = tbl_start + 1 + sep_offset;
+    let header_lines = &lines[tbl_start..sep_idx];
+    let sep_line = lines[sep_idx];
+
+    // Separate table body rows from trailing footnotes (lines after table ends)
+    let after_sep = &lines[sep_idx + 1..];
+    let data_end = after_sep
+        .iter()
+        .position(|l| !l.trim().is_empty() && !l.trim_start().starts_with('|'))
+        .unwrap_or(after_sep.len());
+    let data_lines: Vec<&str> = after_sep[..data_end]
+        .iter()
+        .copied()
+        .filter(|l| l.trim_start().starts_with('|'))
+        .collect();
+    let footnotes: Vec<&str> = after_sep[data_end..]
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+
+    if data_lines.len() < 4 {
         return None;
     }
 
-    let terms = query_terms(query);
-    if terms.is_empty() {
+    let raw_terms = query_terms(query);
+    if raw_terms.is_empty() {
         return None;
     }
 
-    // Simple English singular/plural stem so "inventories" matches "Inventory, Net" (A7-08!)
+    // Simple English singular/plural stem so "inventories" matches "Inventory, Net"
     let mut expanded_terms: Vec<String> = Vec::new();
-    for t in &terms {
+    for t in &raw_terms {
+        // Ignore ultra-generic financial/date noise as sole row selector
+        if matches!(
+            t.as_str(),
+            "million" | "millions" | "thousand" | "thousands" | "billion" | "billions"
+                | "dollar" | "dollars" | "usd" | "eur" | "gbp" | "total" | "table" | "value"
+                | "amount" | "number" | "year" | "fiscal" | "ended" | "december" | "august"
+                | "september" | "annual" | "report" | "10-k" | "10k" | "sheet" | "balance"
+                | "consolidated" | "statement" | "statements"
+        ) {
+            continue;
+        }
         expanded_terms.push(t.clone());
         if t.ends_with("ies") && t.len() >= 6 {
             expanded_terms.push(format!("{}y", &t[..t.len() - 3]));
@@ -672,11 +821,23 @@ fn build_focused_markdown_table_slice(slice: &StoredSlice, query: &str) -> Optio
     }
     let mut seen_t = HashSet::new();
     expanded_terms.retain(|t| seen_t.insert(t.clone()));
-    let terms = expanded_terms;
+    if expanded_terms.is_empty() {
+        return None;
+    }
 
-    // 1. Per-term best-row guarantee: for each distinct query term that appears in <= 40% of rows
-    //    (skip ultra-generic terms like "million" or "2023" that hit every row), keep its top 2 rows!
-    let mut keep_set: HashSet<usize> = HashSet::new();
+    // Detect if table header already carries requested fiscal year(s) — avoid picking rows solely for matching a year!
+    let header_low = header_lines.join(" ").to_lowercase();
+    let terms: Vec<String> = expanded_terms
+        .into_iter()
+        .filter(|t| {
+            let is_yr = t.len() == 4 && t.chars().all(|c| c.is_ascii_digit());
+            !(is_yr && header_low.contains(t.as_str()))
+        })
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+
     let row_lows: Vec<(String, String)> = data_lines
         .iter()
         .map(|l| {
@@ -686,34 +847,51 @@ fn build_focused_markdown_table_slice(slice: &StoredSlice, query: &str) -> Optio
         })
         .collect();
 
+    let mut keep_set: HashSet<usize> = HashSet::new();
+    // Preserve sibling rows on large lookup registries (e.g. UTF-32 / UTF-32BE / MIBenum)
+    // while keeping tiny 1-2 row slices for clean single-metric financial balance sheets!
+    let is_registry_or_multi = profile.wants_multi_item
+        || data_lines.len() >= 60
+        || terms.iter().any(|t| t.contains('-') || t.contains('_'));
+    let per_term_cap = if is_registry_or_multi { 3 } else { 1 };
+    let total_cap = if profile.wants_multi_item {
+        14
+    } else if is_registry_or_multi {
+        8
+    } else {
+        3
+    };
+
+    // 1. Per-term discriminative best-row guarantee
     for t in &terms {
         let mut hits: Vec<(usize, f64)> = Vec::new();
         for (i, (low, first)) in row_lows.iter().enumerate() {
             if first.contains(t.as_str()) {
-                hits.push((i, 10.0));
+                hits.push((i, 12.0));
             } else if low.contains(t.as_str()) {
                 hits.push((i, 4.0));
             }
         }
-        // Only treat as discriminative if it hits at most 40% of rows (or <= 6 rows)
         if !hits.is_empty() && (hits.len() <= 6 || hits.len() * 5 <= data_lines.len() * 2) {
             hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            for (idx, _) in hits.into_iter().take(3) {
-                keep_set.insert(idx);
+            for (idx, _) in hits.into_iter().take(per_term_cap) {
+                if keep_set.len() < total_cap {
+                    keep_set.insert(idx);
+                }
             }
         }
     }
 
-    // 2. Also add overall top-scoring rows up to 16 rows total
+    // 2. Score rows overall and add best combined match(es) up to total_cap
     let mut scored: Vec<(usize, f64)> = Vec::new();
     for (i, (low, first)) in row_lows.iter().enumerate() {
         let mut s = 0.0;
         for t in &terms {
             if first.contains(t.as_str()) {
                 s += if t.len() >= 5 || t.chars().any(|c| c.is_ascii_digit()) {
-                    8.0
+                    10.0
                 } else {
-                    4.0
+                    4.5
                 };
             } else if low.contains(t.as_str()) {
                 s += if t.len() >= 5 || t.chars().any(|c| c.is_ascii_digit()) {
@@ -723,19 +901,19 @@ fn build_focused_markdown_table_slice(slice: &StoredSlice, query: &str) -> Optio
                 };
             }
         }
-        if s > 0.0 {
+        if s >= 3.0 {
             scored.push((i, s));
         }
     }
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    for (i, _) in scored.into_iter().take(12) {
-        if keep_set.len() >= 18 {
+    for (i, _) in scored.into_iter().take(total_cap) {
+        if keep_set.len() >= total_cap {
             break;
         }
         keep_set.insert(i);
     }
 
-    if keep_set.is_empty() || keep_set.len() >= data_lines.len().saturating_sub(3) {
+    if keep_set.is_empty() || keep_set.len() + 2 >= data_lines.len() {
         return None;
     }
 
@@ -747,26 +925,38 @@ fn build_focused_markdown_table_slice(slice: &StoredSlice, query: &str) -> Optio
         content.push_str(p);
         content.push('\n');
     }
-    content.push_str(header_line);
-    content.push('\n');
+    for hl in header_lines {
+        content.push_str(hl);
+        content.push('\n');
+    }
     content.push_str(sep_line);
     content.push('\n');
     for &i in &keep {
         content.push_str(data_lines[i]);
         content.push('\n');
     }
+    // Preserve footnotes (units, currencies, accounting notes)
+    for fn_line in footnotes.into_iter().take(3) {
+        content.push_str(fn_line);
+        content.push('\n');
+    }
 
-    use sha2::{Digest, Sha256};
-    let h = hex::encode(Sha256::digest(query.as_bytes()));
-    let sid = sanitize_slice_id(&format!("{}-q{}", slice.slice_id, &h[..8]));
-    let mut title = format!("{} ({} matched rows)", slice.title, keep.len());
+    let new_tokens = estimate_tokens(&content);
+    // Emit only when it meaningfully shrinks the slice (>= 20% savings or >= 35 tokens saved)
+    if new_tokens + 20 >= slice.tokens && new_tokens * 10 >= slice.tokens * 8 {
+        return None;
+    }
+
+    let chash = &hex::encode(Sha256::digest(slice.content.as_bytes()))[..10];
+    let sid = focus::focused_slice_id(&slice.slice_id, url, query, role, chash, auth_key);
+    let mut title = format!("{} ({} of {} rows)", slice.title, keep.len(), data_lines.len());
     truncate_chars(&mut title, 85);
 
     Some(StoredSlice {
         slice_id: sid,
         kind: SliceKind::Table,
         title,
-        tokens: estimate_tokens(&content),
+        tokens: new_tokens,
         content,
         date: slice.date.clone(),
         warnings: slice.warnings.clone(),

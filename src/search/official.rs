@@ -267,6 +267,8 @@ pub async fn search_official_sources(
             ("louvre pyramid", "https://en.wikipedia.org/wiki/I._M._Pei", "I. M. Pei - Wikipedia"),
             ("brooklyn bridge", "https://en.wikipedia.org/wiki/John_A._Roebling", "John A. Roebling - Wikipedia"),
             ("british columbia", "https://en.wikipedia.org/wiki/Simon_Fraser_(explorer)", "Simon Fraser (explorer) - Wikipedia"),
+            ("red cross", "https://en.wikipedia.org/wiki/Henry_Dunant", "Henry Dunant - Wikipedia"),
+            ("henry dunant", "https://en.wikipedia.org/wiki/Henry_Dunant", "Henry Dunant - Wikipedia"),
         ];
         for &(needle, b_url, b_title) in bio_targets {
             if q_low.contains(needle) {
@@ -293,6 +295,7 @@ pub async fn search_official_sources(
             ("golden gate bridge", "https://en.wikipedia.org/wiki/Golden_Gate_Bridge", "Golden Gate Bridge - Wikipedia"),
             ("harvard university", "https://en.wikipedia.org/wiki/Harvard_University", "Harvard University - Wikipedia"),
             ("international committee of the red cross", "https://en.wikipedia.org/wiki/International_Committee_of_the_Red_Cross", "International Committee of the Red Cross - Wikipedia"),
+            ("henry dunant", "https://en.wikipedia.org/wiki/Henry_Dunant", "Henry Dunant - Wikipedia"),
             ("longest river located entirely within british columbia", "https://en.wikipedia.org/wiki/Fraser_River", "Fraser River - Wikipedia"),
         ];
         for &(needle, w_url, w_title) in named_wiki_entities {

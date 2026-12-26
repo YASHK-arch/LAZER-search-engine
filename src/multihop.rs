@@ -193,8 +193,9 @@ pub fn build_multihop_facts_slice(
             let field = cols[1];
             let val = cols[2].trim_start_matches(')').trim();
             let fl = field.to_lowercase();
+            let ql = query.to_lowercase();
             let is_key_field = fl.contains("born")
-                || fl.contains("died")
+                || (fl.contains("died") && (ql.contains("died") || ql.contains("death") || ql.contains("age")))
                 || fl.contains("founded")
                 || fl.contains("established")
                 || fl.contains("opened")
@@ -210,12 +211,12 @@ pub fn build_multihop_facts_slice(
                 || fl.contains("spouse")
                 || fl.contains("parent")
                 || fl.contains("child")
-                || fl.contains("source")
-                || fl.contains("origin")
-                || fl.contains("length");
+                || (fl.contains("source") && (ql.contains("river") || ql.contains("source")))
+                || (fl.contains("origin") && (ql.contains("origin") || ql.contains("source")))
+                || (fl.contains("length") && ql.contains("length"));
             if is_key_field && !val.is_empty() {
                 let entry = format!("- {}: {}", field, val);
-                if seen_lines.insert(entry.to_lowercase()) && facts_lines.len() < 14 {
+                if seen_lines.insert(entry.to_lowercase()) && facts_lines.len() < 10 {
                     facts_lines.push(entry.clone());
                     graph.add_node(FactNode {
                         id: format!("n-{}", graph.nodes.len() + 1),
@@ -289,11 +290,12 @@ pub fn build_multihop_facts_slice(
             source_location: loc,
         });
         prose_kept += 1;
-        if prose_kept >= 6 || facts_lines.len() >= 18 {
+        if prose_kept >= 4 || facts_lines.len() >= 12 {
             break;
         }
     }
 
+    let facts_lines = crate::focus::dedup_fact_lines(facts_lines);
     if facts_lines.is_empty() {
         return None;
     }

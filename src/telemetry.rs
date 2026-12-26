@@ -1,32 +1,43 @@
-//! Phase 12: Real Benchmark Replay & Diagnostic Telemetry Logger.
+//! Complete Endpoint Token Accounting & Diagnostic Telemetry.
 //!
-//! When `LAZER_TELEMETRY_LOG=<path.jsonl>` is set, writes structured JSONL events
-//! containing all 15 diagnostic fields without EVER logging passwords, cookies, or tokens!
+//! Records measurements from the EXACT serialized JSON response bytes for all
+//! three endpoints (`/find`, `/inspect`, `/open`) without modifying `agent-search/1`.
+//!
+//! IMPORTANT: The official Hack the Flame benchmark tokenizer is NOT exposed by
+//! `run-benchmark.sh`. All `estimated_*_tokens` fields use LAZER's heuristic
+//! approximation (`tokens::estimate_tokens`), NOT an exact BPE tokenizer.
+//! Byte and character counts are always exact.
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TelemetryRecord {
-    pub timestamp: String,
     pub endpoint: String,
-    pub task_id: Option<String>,
-    pub original_query: String,
-    pub role: Option<String>,
-    pub search_provider: Option<String>,
-    pub candidate_urls: Vec<String>,
-    pub selected_url: Option<String>,
-    pub source_trust: Option<f64>,
-    pub content_date: Option<String>,
-    pub extracted_sections: usize,
-    pub selected_slice: Option<String>,
-    pub exact_evidence: Option<String>,
-    pub verification_result: Option<String>,
-    pub token_count: u64,
+    pub timestamp: String,
     pub latency_ms: u64,
+    pub serialized_bytes: usize,
+    pub serialized_chars: usize,
+    pub estimated_response_tokens: u64,
+    pub estimated_content_tokens: u64,
+    pub token_estimator: &'static str,
+    pub num_results: usize,
+    pub num_outline_slices: usize,
+    pub num_opened_slices: usize,
+    pub url_hash: Option<String>,
+    pub slice_id: Option<String>,
+    pub query_hash: Option<String>,
+    pub cache_hit: bool,
+    pub task_id: Option<String>,
     pub failure_origin: Option<String>,
+}
+
+pub fn short_hash(input: &str) -> String {
+    let h = hex::encode(Sha256::digest(input.as_bytes()));
+    h[..12].to_string()
 }
 
 pub struct TelemetryLogger {
@@ -55,6 +66,11 @@ impl TelemetryLogger {
             return;
         };
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
             let _ = writeln!(f, "{}", line);
         }

@@ -1,0 +1,330 @@
+{
+  "passed": 14,
+  "total": 14,
+  "find_sample_bytes": 978,
+  "find_sample_results": 4,
+  "results": [
+    {
+      "name": "01_large_fin_single_metric",
+      "slice_id": "table-1-table:-consolidated-balance-qf5e6498d1",
+      "outline_count": 2,
+      "inspect_bytes": 296,
+      "inspect_est_toks": 62,
+      "open_bytes": 227,
+      "orig_source_est_toks": 301,
+      "orig_slice_est_toks": 271,
+      "focused_slice_est_toks": 31,
+      "open_resp_est_toks": 51,
+      "reduction_pct": 88.6,
+      "expected": [
+        "8,093",
+        "2024"
+      ],
+      "recovered": [
+        "8,093",
+        "2024"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "02_boeing_10k_inventories",
+      "slice_id": "table-1-table:-boeing-consolidated-s-qf1cf21987",
+      "outline_count": 2,
+      "inspect_bytes": 332,
+      "inspect_est_toks": 68,
+      "open_bytes": 335,
+      "orig_source_est_toks": 249,
+      "orig_slice_est_toks": 201,
+      "focused_slice_est_toks": 57,
+      "open_resp_est_toks": 76,
+      "reduction_pct": 71.6,
+      "expected": [
+        "79,743",
+        "2024"
+      ],
+      "recovered": [
+        "79,743",
+        "2024"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "03_costco_10k_inventories",
+      "slice_id": "table-1-table:-costco-wholesale-cons-qfee4ab0be",
+      "outline_count": 2,
+      "inspect_bytes": 324,
+      "inspect_est_toks": 66,
+      "open_bytes": 239,
+      "orig_source_est_toks": 208,
+      "orig_slice_est_toks": 161,
+      "focused_slice_est_toks": 32,
+      "open_resp_est_toks": 53,
+      "reduction_pct": 80.1,
+      "expected": [
+        "18,647",
+        "2024"
+      ],
+      "recovered": [
+        "18,647",
+        "2024"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "04_tech_doc_single_para",
+      "slice_id": "lead-qf09f2ed64",
+      "outline_count": 1,
+      "inspect_bytes": 143,
+      "inspect_est_toks": 30,
+      "open_bytes": 276,
+      "orig_source_est_toks": 345,
+      "orig_slice_est_toks": 323,
+      "focused_slice_est_toks": 46,
+      "open_resp_est_toks": 63,
+      "reduction_pct": 85.8,
+      "expected": [
+        "100 uploads per minute",
+        "429"
+      ],
+      "recovered": [
+        "100 uploads per minute",
+        "429"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "05_comparison_two_windows",
+      "slice_id": "lead",
+      "outline_count": 1,
+      "inspect_bytes": 120,
+      "inspect_est_toks": 27,
+      "open_bytes": 1101,
+      "orig_source_est_toks": 248,
+      "orig_slice_est_toks": 226,
+      "focused_slice_est_toks": 226,
+      "open_resp_est_toks": 242,
+      "reduction_pct": 0.0,
+      "expected": [
+        "1.1 ms",
+        "95 MB",
+        "1.8 ms",
+        "14 MB"
+      ],
+      "recovered": [
+        "1.1 ms",
+        "95 MB",
+        "1.8 ms",
+        "14 MB"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "06_table_lt_14_rows",
+      "slice_id": "table-1-table:-workers-pricing-table-qfeb0795f8",
+      "outline_count": 2,
+      "inspect_bytes": 283,
+      "inspect_est_toks": 61,
+      "open_bytes": 218,
+      "orig_source_est_toks": 159,
+      "orig_slice_est_toks": 115,
+      "focused_slice_est_toks": 29,
+      "open_resp_est_toks": 50,
+      "reduction_pct": 74.8,
+      "expected": [
+        "$5/month",
+        "10 million"
+      ],
+      "recovered": [
+        "$5/month",
+        "10 million"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "07_table_gt_14_rows",
+      "slice_id": "table-1-table:-consolidated-balance-qf81d7d00f",
+      "outline_count": 2,
+      "inspect_bytes": 296,
+      "inspect_est_toks": 62,
+      "open_bytes": 418,
+      "orig_source_est_toks": 301,
+      "orig_slice_est_toks": 271,
+      "focused_slice_est_toks": 79,
+      "open_resp_est_toks": 97,
+      "reduction_pct": 70.8,
+      "expected": [
+        "137,851",
+        "132,272"
+      ],
+      "recovered": [
+        "137,851",
+        "132,272"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "08_complete_table_request",
+      "slice_id": "table-1-table:-workers-pricing-table",
+      "outline_count": 2,
+      "inspect_bytes": 259,
+      "inspect_est_toks": 55,
+      "open_bytes": 540,
+      "orig_source_est_toks": 159,
+      "orig_slice_est_toks": 115,
+      "focused_slice_est_toks": 115,
+      "open_resp_est_toks": 131,
+      "reduction_pct": 0.0,
+      "expected": [
+        "Free",
+        "Enterprise",
+        "Durable Objects",
+        "R2 Storage"
+      ],
+      "recovered": [
+        "Free",
+        "Enterprise",
+        "Durable Objects",
+        "R2 Storage"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "09_multihop_three_relations",
+      "slice_id": "multihop-facts",
+      "outline_count": 4,
+      "inspect_bytes": 397,
+      "inspect_est_toks": 84,
+      "open_bytes": 1152,
+      "orig_source_est_toks": 218,
+      "orig_slice_est_toks": 230,
+      "focused_slice_est_toks": 230,
+      "open_resp_est_toks": 247,
+      "reduction_pct": 0.0,
+      "expected": [
+        "1897",
+        "Fr\u00e9d\u00e9ric Joliot-Curie",
+        "synthesis of new radioactive elements"
+      ],
+      "recovered": [
+        "1897",
+        "Fr\u00e9d\u00e9ric Joliot-Curie",
+        "synthesis of new radioactive elements"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "10_multiple_independent_quotes",
+      "slice_id": "evidence-f3065008",
+      "outline_count": 2,
+      "inspect_bytes": 238,
+      "inspect_est_toks": 50,
+      "open_bytes": 642,
+      "orig_source_est_toks": 189,
+      "orig_slice_est_toks": 123,
+      "focused_slice_est_toks": 123,
+      "open_resp_est_toks": 141,
+      "reduction_pct": 0.0,
+      "expected": [
+        "10%",
+        "Authorization"
+      ],
+      "recovered": [
+        "10%",
+        "Authorization"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "11_contradictory_claim",
+      "slice_id": "evidence-6135c222",
+      "outline_count": 2,
+      "inspect_bytes": 235,
+      "inspect_est_toks": 51,
+      "open_bytes": 488,
+      "orig_source_est_toks": 119,
+      "orig_slice_est_toks": 94,
+      "focused_slice_est_toks": 94,
+      "open_resp_est_toks": 111,
+      "reduction_pct": 0.0,
+      "expected": [
+        "cannot be assured",
+        "unless counsel"
+      ],
+      "recovered": [
+        "cannot be assured",
+        "unless counsel"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "12_oversized_single_sentence",
+      "slice_id": "lead",
+      "outline_count": 1,
+      "inspect_bytes": 101,
+      "inspect_est_toks": 22,
+      "open_bytes": 1894,
+      "orig_source_est_toks": 421,
+      "orig_slice_est_toks": 401,
+      "focused_slice_est_toks": 401,
+      "open_resp_est_toks": 417,
+      "reduction_pct": 0.0,
+      "expected": [
+        "inherently unequal",
+        "Fourteenth Amendment"
+      ],
+      "recovered": [
+        "inherently unequal",
+        "Fourteenth Amendment"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "13_two_queries_same_url_isolation",
+      "slice_id": "table-1-table:-consolidated-balance-qf5e6498d1 vs table-1-table:-consolidated-balance-qffb738e40",
+      "orig_source_est_toks": 301,
+      "orig_slice_est_toks": 271,
+      "focused_slice_est_toks": 31,
+      "reduction_pct": 88.6,
+      "expected": [
+        "distinct IDs",
+        "8,093 only in q1",
+        "47,290 only in q2"
+      ],
+      "recovered": [
+        "distinct=True",
+        "q1_goodwill=True",
+        "q2_debt=True"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    },
+    {
+      "name": "14_missing_qf_slice_returns_not_found",
+      "slice_id": "table-1-table:-consolidated-balance-qfdeadbeef",
+      "orig_source_est_toks": 0,
+      "orig_slice_est_toks": 0,
+      "focused_slice_est_toks": 0,
+      "reduction_pct": 0.0,
+      "expected": [
+        "error.code == not_found"
+      ],
+      "recovered": [
+        "not_found"
+      ],
+      "complete": true,
+      "verdict": "PASS"
+    }
+  ]
+}

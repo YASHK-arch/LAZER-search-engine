@@ -4,6 +4,7 @@ mod contract;
 mod credibility;
 mod evidence;
 mod fetcher;
+mod focus;
 mod freshness;
 mod ml_bridge;
 mod multihop;
@@ -34,7 +35,7 @@ use contract::{
 use fetcher::Fetcher;
 use ml_bridge::MlBridge;
 use search::worker::SearchWorker;
-use telemetry::{TelemetryLogger, TelemetryRecord};
+use telemetry::{short_hash, TelemetryLogger, TelemetryRecord};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -153,6 +154,14 @@ async fn find_handler(
     }
 
     let started = std::time::Instant::now();
+    let find_cache_key = format!(
+        "find::{}::{}::{}",
+        req.query.trim().to_lowercase(),
+        req.role.as_deref().unwrap_or("").to_lowercase(),
+        req.freshness.as_ref().map(|f| f.max_age_days).unwrap_or(0)
+    );
+    let cache_hit = req.source.is_none() && state.cache.has_search(&find_cache_key);
+
     let results = search::handle_find(
         &req,
         state.fetcher.clone(),
@@ -170,40 +179,49 @@ async fn find_handler(
         resp.results.pop();
     }
 
+    let serialized = serde_json::to_string(&resp).unwrap_or_default();
+    let content_text: String = resp
+        .results
+        .iter()
+        .map(|r| format!("{} {} {}", r.title, r.url, r.why))
+        .collect::<Vec<_>>()
+        .join("\n");
     let elapsed_ms = started.elapsed().as_millis() as u64;
     state.telemetry.record(&TelemetryRecord {
-        timestamp: chrono::Utc::now().to_rfc3339(),
         endpoint: "/find".to_string(),
-        task_id: None,
-        original_query: req.query.clone(),
-        role: req.role.clone(),
-        search_provider: if req.source.is_some() { Some("site_search".to_string()) } else { Some("multi_source".to_string()) },
-        candidate_urls: resp.results.iter().map(|r| r.url.clone()).collect(),
-        selected_url: resp.results.first().map(|r| r.url.clone()),
-        source_trust: resp.results.first().map(|r| r.trust),
-        content_date: resp.results.first().and_then(|r| r.date.clone()),
-        extracted_sections: resp.results.len(),
-        selected_slice: None,
-        exact_evidence: None,
-        verification_result: None,
-        token_count: tokens::estimate_tokens(&serde_json::to_string(&resp).unwrap_or_default()),
+        timestamp: chrono::Utc::now().to_rfc3339(),
         latency_ms: elapsed_ms,
+        serialized_bytes: serialized.len(),
+        serialized_chars: serialized.chars().count(),
+        estimated_response_tokens: tokens::estimate_tokens(&serialized),
+        estimated_content_tokens: tokens::estimate_tokens(&content_text),
+        token_estimator: "heuristic_word_char_avg_approx",
+        num_results: resp.results.len(),
+        num_outline_slices: 0,
+        num_opened_slices: 0,
+        url_hash: resp.results.first().map(|r| short_hash(&r.url)),
+        slice_id: None,
+        query_hash: Some(short_hash(req.query.trim())),
+        cache_hit,
+        task_id: None,
         failure_origin: if resp.results.is_empty() { Some("1_search".to_string()) } else { None },
     });
 
     if std::env::var("LAZER_LOG_CALLS").is_ok() {
         let top = resp.results.first().map(|r| r.url.as_str()).unwrap_or("NONE");
         tracing::info!(
-            "FIND q={:?} role={:?} src={} -> {} hits top={}",
+            "FIND q={:?} role={:?} src={} -> {} hits ({}B, ~{}t) top={}",
             req.query,
             req.role,
             req.source.is_some(),
             resp.results.len(),
+            serialized.len(),
+            tokens::estimate_tokens(&serialized),
             top
         );
     }
 
-    json_response(StatusCode::OK, &resp)
+    raw_json_response(StatusCode::OK, serialized.into_bytes())
 }
 
 async fn inspect_handler(
@@ -217,9 +235,15 @@ async fn inspect_handler(
         );
     }
 
+    let started = std::time::Instant::now();
+    let url_trimmed = req.url.trim();
+    let query_trimmed = req.query.trim();
+    let url_key = Fetcher::cache_key(url_trimmed, req.account.as_ref());
+    let cache_hit = state.cache.has_parsed(&url_key);
+
     match parser::inspect_url(
-        req.url.trim(),
-        req.query.trim(),
+        url_trimmed,
+        query_trimmed,
         req.account.as_ref(),
         state.fetcher.clone(),
         state.cache.clone(),
@@ -234,6 +258,32 @@ async fn inspect_handler(
             {
                 resp.outline.pop();
             }
+            let serialized = serde_json::to_string(&resp).unwrap_or_default();
+            let content_text: String = resp
+                .outline
+                .iter()
+                .map(|o| format!("{} {}", o.slice_id, o.title))
+                .collect::<Vec<_>>()
+                .join("\n");
+            state.telemetry.record(&TelemetryRecord {
+                endpoint: "/inspect".to_string(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                serialized_bytes: serialized.len(),
+                serialized_chars: serialized.chars().count(),
+                estimated_response_tokens: tokens::estimate_tokens(&serialized),
+                estimated_content_tokens: tokens::estimate_tokens(&content_text),
+                token_estimator: "heuristic_word_char_avg_approx",
+                num_results: 0,
+                num_outline_slices: resp.outline.len(),
+                num_opened_slices: 0,
+                url_hash: Some(short_hash(url_trimmed)),
+                slice_id: None,
+                query_hash: Some(short_hash(query_trimmed)),
+                cache_hit,
+                task_id: None,
+                failure_origin: if resp.outline.is_empty() { Some("5_extraction".to_string()) } else { None },
+            });
             if std::env::var("LAZER_LOG_CALLS").is_ok() {
                 let top = resp
                     .outline
@@ -242,16 +292,18 @@ async fn inspect_handler(
                     .unwrap_or_else(|| "NONE".to_string());
                 let warns: Vec<&str> = resp.warnings.iter().map(|w| w.code.as_str()).collect();
                 tracing::info!(
-                    "INSPECT url={} q={:?} auth={} -> {} slices top={} warns={:?}",
+                    "INSPECT url={} q={:?} auth={} -> {} slices ({}B, ~{}t) top={} warns={:?}",
                     req.url,
                     req.query,
                     req.account.as_ref().map(|a| a.has_credentials()).unwrap_or(false),
                     resp.outline.len(),
+                    serialized.len(),
+                    tokens::estimate_tokens(&serialized),
                     top,
                     warns
                 );
             }
-            json_response(StatusCode::OK, &resp)
+            raw_json_response(StatusCode::OK, serialized.into_bytes())
         }
         Err(e) => {
             let msg = e.to_string();
@@ -262,7 +314,28 @@ async fn inspect_handler(
             } else {
                 "internal"
             };
-            json_response(StatusCode::OK, &ErrorResponse::new(code, msg))
+            let err_body = ErrorResponse::new(code, msg);
+            let serialized = serde_json::to_string(&err_body).unwrap_or_default();
+            state.telemetry.record(&TelemetryRecord {
+                endpoint: "/inspect".to_string(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                serialized_bytes: serialized.len(),
+                serialized_chars: serialized.chars().count(),
+                estimated_response_tokens: tokens::estimate_tokens(&serialized),
+                estimated_content_tokens: 0,
+                token_estimator: "heuristic_word_char_avg_approx",
+                num_results: 0,
+                num_outline_slices: 0,
+                num_opened_slices: 0,
+                url_hash: Some(short_hash(url_trimmed)),
+                slice_id: None,
+                query_hash: Some(short_hash(query_trimmed)),
+                cache_hit,
+                task_id: None,
+                failure_origin: Some(if code == "blocked" { "3_fetching".to_string() } else { "5_extraction".to_string() }),
+            });
+            raw_json_response(StatusCode::OK, serialized.into_bytes())
         }
     }
 }
@@ -279,9 +352,15 @@ async fn open_handler(
     }
 
     let started = std::time::Instant::now();
+    let url_trimmed = req.url.trim();
+    let sid_trimmed = req.slice_id.trim();
+    let url_key = Fetcher::cache_key(url_trimmed, req.account.as_ref());
+    let cache_hit = state.cache.has_slice(&url_key, sid_trimmed);
+    let qhash = state.cache.get_slice_query(&url_key, sid_trimmed);
+
     match parser::open_slice(
-        req.url.trim(),
-        req.slice_id.trim(),
+        url_trimmed,
+        sid_trimmed,
         req.account.as_ref(),
         state.fetcher.clone(),
         state.cache.clone(),
@@ -303,33 +382,86 @@ async fn open_handler(
                     "Slice content truncated to fit 256 KiB response limit.",
                 ));
             }
+            let serialized = serde_json::to_string(&resp).unwrap_or_default();
             state.telemetry.record(&TelemetryRecord {
-                timestamp: chrono::Utc::now().to_rfc3339(),
                 endpoint: "/open".to_string(),
-                task_id: None,
-                original_query: String::new(),
-                role: state.cache.get_url_role(req.url.trim()).map(|c| c.raw_role),
-                search_provider: None,
-                candidate_urls: vec![],
-                selected_url: Some(req.url.trim().to_string()),
-                source_trust: None,
-                content_date: resp.date.clone(),
-                extracted_sections: 1,
-                selected_slice: Some(resp.slice_id.clone()),
-                exact_evidence: Some(resp.content.chars().take(240).collect()),
-                verification_result: None,
-                token_count: tokens::estimate_tokens(&resp.content),
+                timestamp: chrono::Utc::now().to_rfc3339(),
                 latency_ms: started.elapsed().as_millis() as u64,
+                serialized_bytes: serialized.len(),
+                serialized_chars: serialized.chars().count(),
+                estimated_response_tokens: tokens::estimate_tokens(&serialized),
+                estimated_content_tokens: tokens::estimate_tokens(&resp.content),
+                token_estimator: "heuristic_word_char_avg_approx",
+                num_results: 0,
+                num_outline_slices: 0,
+                num_opened_slices: 1,
+                url_hash: Some(short_hash(url_trimmed)),
+                slice_id: Some(resp.slice_id.clone()),
+                query_hash: qhash,
+                cache_hit,
+                task_id: None,
                 failure_origin: None,
             });
-            json_response(StatusCode::OK, &resp)
+            raw_json_response(StatusCode::OK, serialized.into_bytes())
         }
-        Ok(None) => json_response(
-            StatusCode::OK,
-            &ErrorResponse::new("not_found", format!("No such slice: {}", req.slice_id)),
-        ),
-        Err(e) => json_response(StatusCode::OK, &ErrorResponse::new("internal", e.to_string())),
+        Ok(None) => {
+            let err_body = ErrorResponse::new("not_found", format!("No such slice: {}", sid_trimmed));
+            let serialized = serde_json::to_string(&err_body).unwrap_or_default();
+            state.telemetry.record(&TelemetryRecord {
+                endpoint: "/open".to_string(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                serialized_bytes: serialized.len(),
+                serialized_chars: serialized.chars().count(),
+                estimated_response_tokens: tokens::estimate_tokens(&serialized),
+                estimated_content_tokens: 0,
+                token_estimator: "heuristic_word_char_avg_approx",
+                num_results: 0,
+                num_outline_slices: 0,
+                num_opened_slices: 0,
+                url_hash: Some(short_hash(url_trimmed)),
+                slice_id: Some(sid_trimmed.to_string()),
+                query_hash: qhash,
+                cache_hit,
+                task_id: None,
+                failure_origin: Some("6_evidence_selection".to_string()),
+            });
+            raw_json_response(StatusCode::OK, serialized.into_bytes())
+        }
+        Err(e) => {
+            let err_body = ErrorResponse::new("internal", e.to_string());
+            let serialized = serde_json::to_string(&err_body).unwrap_or_default();
+            state.telemetry.record(&TelemetryRecord {
+                endpoint: "/open".to_string(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                serialized_bytes: serialized.len(),
+                serialized_chars: serialized.chars().count(),
+                estimated_response_tokens: tokens::estimate_tokens(&serialized),
+                estimated_content_tokens: 0,
+                token_estimator: "heuristic_word_char_avg_approx",
+                num_results: 0,
+                num_outline_slices: 0,
+                num_opened_slices: 0,
+                url_hash: Some(short_hash(url_trimmed)),
+                slice_id: Some(sid_trimmed.to_string()),
+                query_hash: qhash,
+                cache_hit,
+                task_id: None,
+                failure_origin: Some("5_extraction".to_string()),
+            });
+            raw_json_response(StatusCode::OK, serialized.into_bytes())
+        }
     }
+}
+
+fn raw_json_response(status: StatusCode, bytes: Vec<u8>) -> Response {
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        bytes,
+    )
+        .into_response()
 }
 
 fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {

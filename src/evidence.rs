@@ -340,7 +340,8 @@ pub async fn build_verified_evidence_slice(
             let coverage = hit_terms as f64 / q_terms.len() as f64;
             let h_boost = holding_signal_boost(query, trimmed);
             let total = term_score + (coverage * 14.0) + h_boost;
-            if total >= 12.0 || h_boost >= 18.0 {
+            let min_thresh = if q_terms.len() >= 5 && hit_terms >= 2 { 7.0 } else { 12.0 };
+            if total >= min_thresh || h_boost >= 18.0 {
                 let start = content[cursor..].find(trimmed).map(|p| cursor + p).unwrap_or(cursor);
                 let end = start + trimmed.len();
                 let hash = hex::encode(Sha256::digest(trimmed.as_bytes()))[..16].to_string();
@@ -433,7 +434,93 @@ pub async fn build_verified_evidence_slice(
         sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    spans.truncate(4);
+    // Keep full EvidenceSpan metadata internally; select only the minimum spans needed for the query!
+    let has_contra = best_contradiction.is_some();
+    let ql_low = query.to_lowercase();
+    let is_compound = claims.len() > 1
+        || ql_low.contains(" and ")
+        || crate::focus::QueryProfile::analyze(query).wants_multi_item;
+    let mut selected_spans: Vec<EvidenceSpan> = Vec::new();
+    if is_compound {
+        // Cover distinct query facets (preserving any contradiction AND any span covering uncovered query terms!)
+        let mut covered: HashSet<String> = HashSet::new();
+        if has_contra {
+            if let Some(c_sp) = spans.iter().find(|s| s.verification_result == "contradiction").cloned() {
+                covered.extend(
+                    q_terms
+                        .iter()
+                        .filter(|t| c_sp.exact_quotation.to_lowercase().contains(t.as_str()))
+                        .cloned(),
+                );
+                selected_spans.push(c_sp);
+            }
+        }
+        if let Some(first) = spans
+            .iter()
+            .find(|s| selected_spans.iter().all(|x| x.exact_quotation != s.exact_quotation))
+            .cloned()
+        {
+            covered.extend(
+                q_terms
+                    .iter()
+                    .filter(|t| first.exact_quotation.to_lowercase().contains(t.as_str()))
+                    .cloned(),
+            );
+            selected_spans.push(first);
+        }
+        // Pick best remaining span(s) that cover NEW uncovered query terms
+        while selected_spans.len() < 3 {
+            let best_new = spans
+                .iter()
+                .filter(|s| selected_spans.iter().all(|x| x.exact_quotation != s.exact_quotation))
+                .map(|s| {
+                    let cl = s.exact_quotation.to_lowercase();
+                    let new_cnt = q_terms
+                        .iter()
+                        .filter(|t| !covered.contains(*t) && cl.contains(t.as_str()))
+                        .count();
+                    (new_cnt, s)
+                })
+                .filter(|(cnt, _)| *cnt > 0)
+                .max_by_key(|(cnt, _)| *cnt);
+            let Some((_, pick)) = best_new else { break };
+            let cl = pick.exact_quotation.to_lowercase();
+            covered.extend(
+                q_terms
+                    .iter()
+                    .filter(|t| cl.contains(t.as_str()))
+                    .cloned(),
+            );
+            selected_spans.push(pick.clone());
+        }
+    } else if has_contra {
+        // Retain top contradiction + top supporting/entailment sentence (if distinct)
+        if let Some(c_sp) = spans.iter().find(|s| s.verification_result == "contradiction").cloned() {
+            selected_spans.push(c_sp);
+        }
+        if let Some(e_sp) = spans
+            .iter()
+            .find(|s| s.verification_result == "entailment" && selected_spans.iter().all(|x| x.exact_quotation != s.exact_quotation))
+            .cloned()
+        {
+            selected_spans.push(e_sp);
+        } else if selected_spans.len() < 2 {
+            if let Some(next_sp) = spans
+                .iter()
+                .find(|s| selected_spans.iter().all(|x| x.exact_quotation != s.exact_quotation))
+                .cloned()
+            {
+                selected_spans.push(next_sp);
+            }
+        }
+    } else if let Some(top) = spans.first() {
+        if top.verification_result == "entailment" && top.confidence_score >= 0.55 {
+            selected_spans.push(top.clone());
+        } else {
+            selected_spans = spans.into_iter().take(2).collect();
+        }
+    }
+    let mut spans = selected_spans;
     if let Some(contra) = &best_contradiction {
         for sp in &mut spans {
             if sp.verification_result != "contradiction" {
@@ -442,20 +529,28 @@ pub async fn build_verified_evidence_slice(
         }
     }
 
-    // Format compact verbatim slice (~120-280 tokens — huge token savings vs dumping 2,000-tok chunks!)
-    let mut out = format!("# Verified Evidence Spans ({})\n\n", page_title);
+    // Format compact agent-facing output (omits verbose internal hashes/offsets/confidence labels
+    // while keeping full 11-field `EvidenceSpan` returned alongside the slice!).
+    let mut out = format!("# Verified Evidence ({})\n\n", page_title);
     for (i, sp) in spans.iter().enumerate() {
-        out.push_str(&format!(
-            "{}. [{} | conf={:.2} | chars {}..{} | sha={}]\n   \"{}\"\n   Source section: {}\n\n",
-            i + 1,
-            sp.verification_result.to_uppercase(),
-            sp.confidence_score,
-            sp.char_start,
-            sp.char_end,
-            sp.content_hash,
-            sp.exact_quotation,
-            sp.section_heading,
-        ));
+        let tag = if sp.verification_result == "contradiction" {
+            "[CONTRADICTION] "
+        } else if sp.verification_result == "entailment" {
+            "[ENTAILMENT] "
+        } else {
+            ""
+        };
+        if spans.len() == 1 {
+            out.push_str(&format!("{}\"{}\"\nSection: {}\n", tag, sp.exact_quotation, sp.section_heading));
+        } else {
+            out.push_str(&format!(
+                "{}. {}\"{}\" ({})\n",
+                i + 1,
+                tag,
+                sp.exact_quotation,
+                sp.section_heading,
+            ));
+        }
     }
 
     let q_hash = &hex::encode(Sha256::digest(query.as_bytes()))[..8];

@@ -661,3 +661,19 @@ fn unique_id(used: &mut HashSet<String>, base: &str) -> String {
     }
     clean
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_chunk_paragraphs_never_truncates_oversized_sentence() {
+        let long_sent = format!(
+            "The Supreme Court held that separate educational facilities are inherently unequal, {}.",
+            "constituting a denial of equal protection ".repeat(25)
+        );
+        let chunks = chunk_paragraphs(&long_sent, 120);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), long_sent.len());
+    }
+}

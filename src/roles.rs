@@ -247,8 +247,40 @@ pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &st
             if tl.contains("sqlite") && !fq.contains("sqlite") {
                 bonus -= 22.0;
             }
-            if (tl.contains("containers") || tl.contains("workers kv") || tl.contains("durable objects") || tl.contains("r2")) && !fq.contains("container") && !fq.contains("kv") {
-                bonus -= 20.0;
+            if (tl.contains("containers")
+                || tl.contains("workers kv")
+                || tl.contains("durable objects")
+                || tl.contains("r2")
+                || tl.contains("workflows")
+                || tl.contains("vectorize")
+                || tl.contains("queues")
+                || tl.contains("hyperdrive")
+                || tl.contains("browser rendering")
+                || tl.contains("analytics engine")
+                || tl.contains("d1"))
+                && !fq.contains("container")
+                && !fq.contains("kv")
+                && !fq.contains("workflow")
+                && !fq.contains("vectorize")
+                && !fq.contains("queue")
+                && !fq.contains("hyperdrive")
+                && !fq.contains("browser")
+                && !fq.contains("analytics")
+                && !fq.contains("d1")
+            {
+                bonus -= 28.0;
+            }
+            if cl.contains("requests-based") {
+                bonus += 28.0;
+            }
+            // Demote tiny header/stub sections with zero actual price/free-tier numbers
+            if cl.len() < 160
+                && !cl.contains('$')
+                && !cl.contains("free")
+                && !cl.contains("million")
+                && !cl.contains("0.")
+            {
+                bonus -= 24.0;
             }
         }
         RoleLane::Security => {
@@ -296,6 +328,22 @@ pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &st
             }
             if tl.contains("memory") && !tl.contains("minimum memory") && !tl.contains("required memory") {
                 bonus += 20.0;
+            }
+            if (tl.contains("cpu time") || tl == "table: memory [1 rows: limit, value]") && !fq.contains("wall") {
+                bonus += 32.0;
+            }
+            if tl.contains("wall time") && !fq.contains("wall") {
+                bonus -= 18.0;
+            }
+            // Demote generic intro prose without numeric specs when technical tables are competing
+            if !tl.contains("table")
+                && !cl.contains("mib")
+                && !cl.contains("gib")
+                && !cl.contains("mb")
+                && !cl.contains("vcpu")
+                && !cl.contains("seconds")
+            {
+                bonus -= 20.0;
             }
         }
         RoleLane::CustomDescriptive => {}

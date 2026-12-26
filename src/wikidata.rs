@@ -211,6 +211,62 @@ pub async fn fetch_wikidata_facts(
     if lines.is_empty() { None } else { Some(lines) }
 }
 
+/// Query-aware filtering of Wikidata triples so unrelated attributes (e.g. death date,
+/// unrelated awards, or generic descriptions) do not bloat multi-hop responses.
+pub fn filter_wikidata_facts(lines: Vec<String>, query: &str) -> Vec<String> {
+    let ql = query.to_lowercase();
+    let wants_death = ql.contains("died") || ql.contains("death");
+    let wants_award = ql.contains("nobel") || ql.contains("prize") || ql.contains("award") || ql.contains("laureate");
+    let wants_family = ql.contains("daughter")
+        || ql.contains("son")
+        || ql.contains("married")
+        || ql.contains("spouse")
+        || ql.contains("wife")
+        || ql.contains("husband")
+        || ql.contains("parent")
+        || ql.contains("father")
+        || ql.contains("mother")
+        || ql.contains("child")
+        || ql.contains("brother")
+        || ql.contains("sister");
+    let wants_design = ql.contains("design") || ql.contains("architect") || ql.contains("creator") || ql.contains("built") || ql.contains("engineer");
+    let wants_birth = ql.contains("born") || ql.contains("birth") || ql.contains("how old") || ql.contains("age") || ql.contains("years");
+    let wants_date = ql.contains("found") || ql.contains("open") || ql.contains("launch") || ql.contains("dedicat") || ql.contains("year") || ql.contains("date");
+    let wants_named = ql.contains("named") || ql.contains("namesake");
+
+    let mut out = Vec::new();
+    for line in lines {
+        let ll = line.to_lowercase();
+        let keep = if ll.contains("date of death") {
+            wants_death
+        } else if ll.contains("award received") {
+            wants_award && (ll.contains("nobel") || !ql.contains("nobel"))
+        } else if ll.contains("father:") || ll.contains("mother:") || ll.contains("spouse:") || ll.contains("child:") {
+            wants_family
+        } else if ll.contains("designed by") || ll.contains("architect") || ll.contains("creator") {
+            wants_design || wants_birth
+        } else if ll.contains("named after") {
+            wants_named || true // high-signal namesake edge
+        } else if ll.contains("date of birth") || ll.contains("place of birth") {
+            wants_birth || wants_date
+        } else if ll.contains("founded/inception") || ll.contains("launch date") || ll.contains("official opening") || ll.contains("founded by") {
+            wants_date
+        } else if ll.contains("key event") {
+            wants_date
+        } else {
+            // Skip generic entity description line if we already have targeted triples
+            false
+        };
+        if keep {
+            out.push(line);
+        }
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    crate::focus::dedup_fact_lines(out)
+}
+
 fn extract_qualifier_year(claim: &Value) -> Option<String> {
     let t = claim
         .pointer("/qualifiers/P585/0/datavalue/value/time")
