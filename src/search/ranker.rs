@@ -396,22 +396,48 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
         boost += 36.0;
     }
 
+    // Cross-vendor mismatch guard: NEVER rank another cloud vendor's docs above first-party!
+    if (q_low.contains("cloud run") || q_low.contains("google cloud")) && dom.contains("amazon.com") {
+        boost -= 80.0;
+    }
+    if q_low.contains("cloudflare") && (dom.contains("amazon.com") || dom.contains("cloud.google.com")) {
+        boost -= 80.0;
+    }
+    if q_low.contains("aws lambda") && (dom.contains("cloudflare.com") || dom.contains("cloud.google.com")) {
+        boost -= 80.0;
+    }
+
     // Legal opinion primary source boost over summaries (demote Cloudflare-gated / commercial teaser hosts!)
     if q_low.contains(" v. ") || q_low.contains("u.s.") || q_low.contains("f.3d") || q_low.contains("opinion") {
         if dom.contains("law.cornell.edu")
+            || dom.contains("uscourts.gov")
+            || dom.contains("govinfo.gov")
             || dom.contains("courtlistener.com")
             || dom.contains("openjurist.org")
             || dom.contains("wikisource.org")
             || dom.contains("loc.gov")
         {
-            boost += 36.0;
+            boost += 42.0;
         } else if dom.contains("justia.com")
             || dom.contains("findlaw.com")
             || dom.contains("vlex.com")
             || dom.contains("patentcourt.org")
+            || dom.contains("midpage.ai")
+            || dom.contains("casebriefs.com")
         {
-            boost -= 32.0;
+            boost -= 38.0;
         }
+    }
+
+    // Primary Nobel Prize authority & penalize secondary summary/list-of-people pages on multi-hop queries
+    if dom.contains("nobelprize.org") && q_low.contains("nobel") {
+        boost += 42.0;
+    }
+    if crate::evidence::is_secondary_citation_page(url, "") {
+        boost -= 28.0;
+    }
+    if u_low.contains("list_of_people_from_") || u_low.contains("timeline_of_") {
+        boost -= 30.0;
     }
 
     // Demote Cloudflare-challenged britannica.com below Wikipedia/NASA/official primary sources
@@ -508,6 +534,10 @@ pub fn rank_candidates(
             .date
             .or_else(|| crate::parser::dates::extract_date("", &c.snippet, None, &c.url));
 
+        // P1 — Blocker 5: Version-aware SemVer & 6-tier source priority scoring
+        let vmeta = crate::freshness::extract_version_metadata(&c.url, &c.url, "", &format!("{} {}", c.title, c.snippet), None);
+        let version_bonus = crate::freshness::version_aware_score(query, &c.url, &c.title, &vmeta) * 0.45;
+
         let mut fresh_bonus = 0.0;
         if let Some(d) = &date {
             if let Some(f) = freshness {
@@ -525,6 +555,7 @@ pub fn rank_candidates(
         let total = rel
             + role_bonus
             + auth_boost
+            + version_bonus
             + c.extra_boost
             + fresh_bonus
             + if c.url.contains("en.wikipedia.org/wiki/")
@@ -611,5 +642,6 @@ pub fn is_trusted_official_domain(dom: &str) -> bool {
                 | "law.cornell.edu"
                 | "courtlistener.com"
                 | "openjurist.org"
+                | "nobelprize.org"
         )
 }

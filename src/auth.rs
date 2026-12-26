@@ -286,3 +286,59 @@ fn format_cookie_header(jar: &HashMap<String, String>) -> String {
         .collect::<Vec<_>>()
         .join("; ")
 }
+
+/// Remove a stored authenticated session (equivalent to `site_logout`).
+#[allow(dead_code)]
+pub fn logout_session(target_url: &str, account: &Account, cache: &EngineCache) {
+    let fp = account_fingerprint(target_url, account);
+    cache.remove_auth_cookie(&fp);
+}
+
+/// Detect whether a cached session has expired (bounced back to login shell or 401).
+pub fn is_session_expired(login_wall: bool, status: u16) -> bool {
+    login_wall || status == 401
+}
+
+/// Optional authenticated Playwright browser fetch for JS-rendered member portals.
+/// Strictly host-scoped and never logs credentials, cookies, or session tokens.
+pub async fn fetch_authenticated_with_playwright(
+    target_url: &str,
+    account: &Account,
+    ml_bridge: &crate::ml_bridge::MlBridge,
+) -> Option<crate::cache::FetchedDoc> {
+    if !ml_bridge.playwright_enabled()
+        || !account.has_credentials()
+        || !same_site_for_account(target_url, account)
+    {
+        return None;
+    }
+    let profile_key = account_fingerprint(target_url, account);
+    let pw = ml_bridge
+        .playwright_fetch(
+            target_url,
+            &profile_key[..24],
+            account.cookie.trim(),
+            account.login_url.trim(),
+            account.username.trim(),
+            account.password.trim(),
+        )
+        .await
+        .ok()?;
+    let bytes = pw.html.into_bytes();
+    let login_wall = crate::fetcher::detect_login_wall(
+        target_url,
+        &pw.final_url,
+        pw.status,
+        &pw.content_type,
+        &bytes,
+    );
+    Some(crate::cache::FetchedDoc {
+        final_url: pw.final_url,
+        status: pw.status,
+        content_type: pw.content_type,
+        last_modified: None,
+        bytes,
+        login_wall,
+        authenticated: !login_wall,
+    })
+}

@@ -9,7 +9,10 @@ use crate::contract::{
     sanitize_slice_id, truncate_chars, Account, InspectResponse, OpenResponse, OutlineSlice,
     SliceKind, Warning,
 };
+use crate::evidence;
 use crate::fetcher::Fetcher;
+use crate::ml_bridge::MlBridge;
+use crate::multihop;
 use crate::search::worker::SearchWorker;
 use crate::tokens::{estimate_tokens, query_terms, relevance_score};
 use once_cell::sync::Lazy;
@@ -27,19 +30,85 @@ pub async fn inspect_url(
     fetcher: Arc<Fetcher>,
     cache: Arc<EngineCache>,
     worker: Arc<SearchWorker>,
+    ml_bridge: Arc<MlBridge>,
 ) -> anyhow::Result<InspectResponse> {
     let url_key = Fetcher::cache_key(url, account);
-    let parsed = get_or_parse_doc(url, account, &url_key, fetcher, cache.clone(), worker).await?;
+    let parsed = get_or_parse_doc(url, account, &url_key, fetcher, cache.clone(), worker, ml_bridge.clone()).await?;
 
     let mut warnings = parsed.warnings.clone();
+
+    // P1 — Blocker 9: Recover role context saved during `/find` so `/inspect` preserves persona awareness!
+    let active_role = cache.get_url_role(url).or_else(|| cache.get_url_role(&parsed.url));
+    let effective_query = match &active_role {
+        Some(ctx) => ctx.augment_inspect_query(query),
+        None => query.to_string(),
+    };
+
+    // P2 — Blocker 3: Optional local ML injection classifier on untrusted non-official slices
+    let dom = crate::search::ranker::extract_domain(&parsed.url);
+    let is_trusted_primary = crate::search::ranker::is_trusted_official_domain(&dom);
+    if !is_trusted_primary && ml_bridge.inj_enabled() && !parsed.slices.is_empty() {
+        let samples: Vec<String> = parsed
+            .slices
+            .iter()
+            .take(8)
+            .map(|s| s.content.chars().take(1200).collect())
+            .collect();
+        if let Ok(cls_res) = ml_bridge.classify_injection(&samples).await {
+            if cls_res.iter().any(|r| r.is_injection && r.score >= 0.85)
+                && !warnings.iter().any(|w| w.code == "injection")
+            {
+                warnings.push(Warning::new(
+                    "injection",
+                    "Local ML injection-guard classifier flagged suspicious instruction content.",
+                ));
+            }
+        }
+    }
 
     // Build dynamic query-focused compact slices for large tables/sections so the agent gets
     // exact headers + matching rows in ~60-180 tokens!
     let mut candidates: Vec<(f64, StoredSlice)> = Vec::new();
     let mut focused_slices: Vec<StoredSlice> = Vec::new();
 
+    // P0 — Blocker 2: Synthesize compact NLI/numeric-verified verbatim EvidenceSpan slice!
+    if !parsed.url.is_empty() && !warnings.iter().any(|w| w.code == "login_required") {
+        if let Some((mut ev_slice, _spans)) = evidence::build_verified_evidence_slice(
+            &parsed.url,
+            &parsed.title,
+            parsed.date.as_deref(),
+            &parsed.slices,
+            query,
+            &ml_bridge,
+        )
+        .await
+        {
+            ev_slice.warnings = warnings.clone();
+            cache.put_slice(&url_key, ev_slice.clone());
+            candidates.push((120.0, ev_slice));
+        }
+
+        // P0 — Blocker 10: Synthesize compact infobox + narrative prose multi-hop EvidenceGraph slice!
+        if let Some((mut mh_slice, _graph)) = multihop::build_multihop_facts_slice(
+            &parsed.url,
+            &parsed.title,
+            parsed.date.as_deref(),
+            &parsed.slices,
+            query,
+        ) {
+            mh_slice.warnings = warnings.clone();
+            cache.put_slice(&url_key, mh_slice.clone());
+            candidates.push((105.0, mh_slice));
+        }
+    }
+
     for slice in &parsed.slices {
-        let mut score = relevance_score(query, &slice.title, &slice.content);
+        let mut score = relevance_score(&effective_query, &slice.title, &slice.content);
+
+        // P1 — Blocker 9: Apply explicit role-lane slice scoring when role was preserved from `/find`
+        if let Some(ctx) = &active_role {
+            score += crate::roles::slice_role_bonus(ctx, &slice.title, &slice.content);
+        }
 
         // Wikipedia Infoboxes and Lead prose sections get a structural boost for biographical/entity/multi-hop queries
         if slice.slice_id == "infobox" {
@@ -124,8 +193,25 @@ pub async fn inspect_url(
     }
 
     // Sort slices by query relevance descending (preserve natural order on tie)
-    if !query.trim().is_empty() {
+    if !effective_query.trim().is_empty() {
         candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    // P1 — Optional local dense embedding reranking over top 8 candidate slices (LAZER_EMBED=1)
+    if ml_bridge.embed_enabled() && candidates.len() >= 2 && !effective_query.trim().is_empty() {
+        let top_n = candidates.len().min(8);
+        let docs: Vec<String> = candidates[..top_n]
+            .iter()
+            .map(|(_, s)| format!("{}\n{}", s.title, s.content.chars().take(700).collect::<String>()))
+            .collect();
+        if let Ok(sims) = ml_bridge.embed_rerank(&effective_query, &docs).await {
+            for (i, sim) in sims.into_iter().enumerate() {
+                if i < top_n {
+                    candidates[i].0 += sim * 35.0;
+                }
+            }
+            candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        }
     }
 
     // Guarantee Wikipedia prose `lead` stays visible alongside `infobox` (no infobox-only multi-hop drops!)
@@ -151,7 +237,7 @@ pub async fn inspect_url(
             title,
             tokens: s.tokens,
         });
-        if outline.len() >= 16 {
+        if outline.len() >= 12 {
             break;
         }
     }
@@ -167,6 +253,7 @@ pub async fn open_slice(
     fetcher: Arc<Fetcher>,
     cache: Arc<EngineCache>,
     worker: Arc<SearchWorker>,
+    ml_bridge: Arc<MlBridge>,
 ) -> anyhow::Result<Option<OpenResponse>> {
     let url_key = Fetcher::cache_key(url, account);
 
@@ -182,7 +269,7 @@ pub async fn open_slice(
     }
 
     // 2. Otherwise parse the document and locate slice_id
-    let parsed = get_or_parse_doc(url, account, &url_key, fetcher, cache.clone(), worker).await?;
+    let parsed = get_or_parse_doc(url, account, &url_key, fetcher, cache.clone(), worker, ml_bridge).await?;
     for s in &parsed.slices {
         cache.put_slice(&url_key, s.clone());
     }
@@ -207,6 +294,7 @@ async fn get_or_parse_doc(
     fetcher: Arc<Fetcher>,
     cache: Arc<EngineCache>,
     worker: Arc<SearchWorker>,
+    ml_bridge: Arc<MlBridge>,
 ) -> anyhow::Result<ParsedDoc> {
     if let Some(p) = cache.get_parsed(url_key) {
         return Ok(p);
@@ -228,10 +316,10 @@ async fn get_or_parse_doc(
     let ct_low = doc.content_type.to_lowercase();
     let url_low = doc.final_url.to_lowercase();
 
-    // Handle PDF
+    // Handle PDF (fast pypdf path + optional Docling fallback when LAZER_DOCLING=1)
     if ct_low.contains("application/pdf") || url_low.ends_with(".pdf") {
         let date = dates::extract_date("", "", doc.last_modified.as_deref(), &doc.final_url);
-        let slices = pdf::parse_pdf_document(&worker, &doc.bytes, date.clone(), &warnings).await;
+        let slices = pdf::parse_pdf_document(&worker, &ml_bridge, &doc.bytes, date.clone(), &warnings).await;
         let parsed = ParsedDoc {
             url: doc.final_url,
             title: "PDF Document".to_string(),
@@ -316,10 +404,28 @@ async fn get_or_parse_doc(
         )
     });
 
+    // P1 — Blocker 5: Version-aware metadata extraction (10 fields + SemVer + redirect/deprecation/EOL)
+    let vmeta = crate::freshness::extract_version_metadata(
+        url,
+        &doc.final_url,
+        &inj.cleaned_html,
+        &html_out.plain_text,
+        doc.last_modified.as_deref(),
+    );
     if let Some(note) =
         dates::detect_outdated_signals(&inj.cleaned_html, &html_out.plain_text, final_date.as_deref())
     {
         warnings.push(Warning::new("outdated", note));
+    } else if let Some(sup) = &vmeta.superseded_version {
+        warnings.push(Warning::new(
+            "outdated",
+            format!("Document indicates it has been superseded by {}", sup),
+        ));
+    } else if let Some(eol) = &vmeta.eol_info {
+        warnings.push(Warning::new(
+            "outdated",
+            format!("Document references end-of-life status: {}", eol),
+        ));
     }
 
     // If login wall was detected, replace raw login-form shell with an explicit clean notice

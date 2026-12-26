@@ -1,10 +1,14 @@
+use crate::cache::EngineCache;
 use crate::contract::{Account, FindResult, Freshness};
+use crate::credibility::{compute_simhash, evaluate_source_credibility, hamming_distance, sentence_shingle_overlap};
 use crate::fetcher::Fetcher;
 use crate::parser::dates::{detect_outdated_signals, extract_date};
 use crate::parser::injection::scan_html_for_injection;
+use crate::roles::RoleContext;
 use crate::search::ranker::{
-    compute_spam_penalty, expand_role_terms, extract_domain, role_relevance_bonus,
+    expand_role_terms, extract_domain, role_relevance_bonus,
 };
+use crate::search::worker::SearchWorker;
 use crate::tokens::{relevance_score, shingle_jaccard};
 use futures::future::join_all;
 use scraper::{Html, Selector};
@@ -26,6 +30,8 @@ struct RawSiteHit {
 /// anti-spam shingle dedup, role relevance, and injection safety!
 pub async fn search_benchmark_site(
     fetcher: Arc<Fetcher>,
+    _cache: Arc<EngineCache>,
+    _worker: Arc<SearchWorker>,
     search_url: &str,
     query: &str,
     role: Option<&str>,
@@ -119,6 +125,12 @@ pub async fn search_benchmark_site(
     }
 
     let mut items: Vec<Enriched> = Vec::new();
+    let mut extra_links_to_follow: Vec<RawSiteHit> = Vec::new();
+    let mut already_fetched: HashSet<String> = prefetched
+        .iter()
+        .map(|(h, _)| h.url.trim_end_matches('/').to_string())
+        .collect();
+
     for (hit, doc_opt) in prefetched {
         if let Some(doc) = doc_opt {
             let html = String::from_utf8_lossy(&doc.bytes).into_owned();
@@ -132,7 +144,26 @@ pub async fn search_benchmark_site(
                 .clone()
                 .or_else(|| extract_date(&inj.cleaned_html, &clean_text, doc.last_modified.as_deref(), &hit.url));
             let outdated_note = detect_outdated_signals(&inj.cleaned_html, &clean_text, page_date.as_deref());
-            let (spam_pen, has_empirical) = compute_spam_penalty(&hit.url, &page_title, &clean_text, &html);
+            let cred = evaluate_source_credibility(&hit.url, &page_title, &clean_text, &html, 0);
+            let spam_pen = (0.84 - cred.trust_score).clamp(0.0, 0.75);
+
+            // Follow ordinance/amendment/suspension links inside register/index pages (fixes H-FV-01!)
+            let ul = hit.url.to_lowercase();
+            if (ul.contains("register") || ul.contains("ordinance") || ul.contains("amendment") || ul.contains("index"))
+                && extra_links_to_follow.len() < 8
+            {
+                for link in parse_site_search_response(&doc.final_url, "text/html", &doc.bytes) {
+                    let norm = link.url.trim_end_matches('/').to_string();
+                    let same_host = Url::parse(&link.url).ok().and_then(|u| u.host_str().map(str::to_string))
+                        == Url::parse(&hit.url).ok().and_then(|u| u.host_str().map(str::to_string));
+                    if same_host && already_fetched.insert(norm) {
+                        extra_links_to_follow.push(link);
+                        if extra_links_to_follow.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
 
             items.push(Enriched {
                 hit,
@@ -140,21 +171,21 @@ pub async fn search_benchmark_site(
                 body_text: clean_text,
                 date: page_date,
                 spam_penalty: spam_pen,
-                has_empirical,
+                has_empirical: cred.has_empirical_evidence,
                 has_injection: inj.hidden_injection_removed || inj.live_injection_detected,
                 outdated_note,
                 login_wall: doc.login_wall,
             });
         } else {
-            let (spam_pen, has_empirical) =
-                compute_spam_penalty(&hit.url, &hit.title, &hit.snippet, "");
+            let cred = evaluate_source_credibility(&hit.url, &hit.title, &hit.snippet, "", 0);
+            let spam_pen = (0.84 - cred.trust_score).clamp(0.0, 0.75);
             items.push(Enriched {
                 title: hit.title.clone(),
                 body_text: hit.snippet.clone(),
                 date: hit.date.clone(),
                 hit,
                 spam_penalty: spam_pen,
-                has_empirical,
+                has_empirical: cred.has_empirical_evidence,
                 has_injection: false,
                 outdated_note: None,
                 login_wall: false,
@@ -162,20 +193,65 @@ pub async fn search_benchmark_site(
         }
     }
 
-    // Cross-document near-duplicate 3-gram shingle detection!
+    // Fetch discovered ordinance/amendment child pages concurrently (H-FV-01)
+    if !extra_links_to_follow.is_empty() {
+        let extra_futs = extra_links_to_follow.into_iter().map(|hit| {
+            let fetcher = fetcher.clone();
+            let acc = account.cloned();
+            async move {
+                let fetched = fetcher.fetch(&hit.url, acc.as_ref()).await.ok();
+                (hit, fetched)
+            }
+        });
+        for (hit, doc_opt) in join_all(extra_futs).await {
+            if let Some(doc) = doc_opt {
+                let html = String::from_utf8_lossy(&doc.bytes).into_owned();
+                let inj = scan_html_for_injection(&html);
+                let clean_text = extract_visible_plain(&inj.cleaned_html);
+                let page_title = extract_html_title(&inj.cleaned_html)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| hit.title.clone());
+                let page_date = hit
+                    .date
+                    .clone()
+                    .or_else(|| extract_date(&inj.cleaned_html, &clean_text, doc.last_modified.as_deref(), &hit.url));
+                let outdated_note = detect_outdated_signals(&inj.cleaned_html, &clean_text, page_date.as_deref());
+                let cred = evaluate_source_credibility(&hit.url, &page_title, &clean_text, &html, 0);
+                let spam_pen = (0.84 - cred.trust_score).clamp(0.0, 0.75);
+                items.push(Enriched {
+                    hit,
+                    title: page_title,
+                    body_text: clean_text,
+                    date: page_date,
+                    spam_penalty: spam_pen,
+                    has_empirical: cred.has_empirical_evidence,
+                    has_injection: inj.hidden_injection_removed || inj.live_injection_detected,
+                    outdated_note,
+                    login_wall: doc.login_wall,
+                });
+            }
+        }
+    }
+
+    // Cross-document near-duplicate detection via 64-bit SimHash + 3-gram/5-gram shingles!
     // Catches affiliate "Top 10" clones sharing the same order/sentences (Blocker 6),
-    // WITHOUT penalizing short statutory/amendment pages that share only legal titles.
+    // WITHOUT penalizing short statutory/amendment pages or small independent engineering sites!
+    let simhashes: Vec<u64> = items.iter().map(|it| compute_simhash(&it.body_text)).collect();
     let mut dup_counts = vec![0usize; items.len()];
     for i in 0..items.len() {
         for j in (i + 1)..items.len() {
-            let sim = shingle_jaccard(&items[i].body_text, &items[j].body_text);
+            let sim3 = shingle_jaccard(&items[i].body_text, &items[j].body_text);
+            let sim5 = sentence_shingle_overlap(&items[i].body_text, &items[j].body_text);
+            let h_dist = hamming_distance(simhashes[i], simhashes[j]);
             let min_words = items[i]
                 .body_text
                 .split_whitespace()
                 .count()
                 .min(items[j].body_text.split_whitespace().count());
             let both_have_spam = items[i].spam_penalty > 0.0 || items[j].spam_penalty > 0.0;
-            if (both_have_spam && sim >= 0.16) || (min_words >= 45 && sim >= 0.38) {
+            let near_dup = (both_have_spam && (sim3 >= 0.16 || sim5 >= 0.15 || h_dist <= 16))
+                || (min_words >= 45 && (sim3 >= 0.38 || sim5 >= 0.32 || h_dist <= 10));
+            if near_dup {
                 dup_counts[i] += 1;
                 dup_counts[j] += 1;
             }
@@ -183,17 +259,19 @@ pub async fn search_benchmark_site(
     }
 
     let role_terms = role.map(expand_role_terms).unwrap_or_default();
+    let role_ctx = role
+        .filter(|r| !r.trim().is_empty())
+        .map(|r| RoleContext::from_role_and_query(r, query));
     let mut scored: Vec<(f64, FindResult)> = Vec::new();
 
     for (idx, item) in items.into_iter().enumerate() {
         let mut rel = relevance_score(query, &item.title, &item.body_text);
-        if let Some(r_str) = role {
-            if !r_str.trim().is_empty() {
-                // Make role fit the dominant ranking factor when a role is supplied (fixes B9-1!)
-                let role_bm25 = relevance_score(r_str, &item.title, &item.body_text);
-                let role_path = role_relevance_bonus(&role_terms, &item.hit.url, &item.title, &item.body_text);
-                rel = (rel * 0.35) + (role_bm25 * 3.2) + (role_path * 1.8);
-            }
+        if let Some(ctx) = &role_ctx {
+            // Make role fit the dominant ranking factor when a role is supplied (fixes B9-1!)
+            let role_bm25 = relevance_score(&ctx.raw_role, &item.title, &item.body_text);
+            let lane_bonus = crate::roles::slice_role_bonus(ctx, &item.title, &item.body_text);
+            let role_path = role_relevance_bonus(&role_terms, &item.hit.url, &item.title, &item.body_text);
+            rel = (rel * 0.25) + (role_bm25 * 3.0) + (lane_bonus * 1.4) + (role_path * 1.5);
         }
 
         // Duplicate clone penalty (e.g. 3 identical affiliate listicles!)

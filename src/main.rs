@@ -1,9 +1,17 @@
 mod auth;
 mod cache;
 mod contract;
+mod credibility;
+mod evidence;
 mod fetcher;
+mod freshness;
+mod ml_bridge;
+mod multihop;
 mod parser;
+mod roles;
 mod search;
+mod searcrawl;
+mod telemetry;
 mod tokens;
 
 use axum::{
@@ -20,7 +28,9 @@ use contract::{
     MAX_FIND_BYTES, MAX_INSPECT_BYTES, MAX_OPEN_BYTES,
 };
 use fetcher::Fetcher;
+use ml_bridge::MlBridge;
 use search::worker::SearchWorker;
+use telemetry::{TelemetryLogger, TelemetryRecord};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -46,6 +56,8 @@ struct AppState {
     cache: Arc<EngineCache>,
     worker: Arc<SearchWorker>,
     fetcher: Arc<Fetcher>,
+    ml_bridge: Arc<MlBridge>,
+    telemetry: Arc<TelemetryLogger>,
 }
 
 #[tokio::main]
@@ -56,12 +68,21 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let script_path = locate_worker_script();
-    tracing::info!("Starting lazer-search on {}:{} (worker: {})", args.host, args.port, script_path.display());
+    let script_path = locate_worker_script("search_worker.py");
+    let ml_script_path = locate_worker_script("ml_worker.py");
+    tracing::info!(
+        "Starting lazer-search on {}:{} (worker: {}, ml: {})",
+        args.host,
+        args.port,
+        script_path.display(),
+        ml_script_path.display()
+    );
 
     let cache = Arc::new(EngineCache::new());
     let worker = Arc::new(SearchWorker::new(script_path, args.workers));
-    let fetcher = Arc::new(Fetcher::new(cache.clone(), worker.clone()));
+    let ml_bridge = Arc::new(MlBridge::new(ml_script_path));
+    let fetcher = Arc::new(Fetcher::new(cache.clone(), worker.clone(), ml_bridge.clone()));
+    let telemetry = Arc::new(TelemetryLogger::from_env());
 
     // Warm up one worker in background so first /find is fast without delaying port bind!
     let warm_worker = worker.clone();
@@ -73,6 +94,8 @@ async fn main() -> anyhow::Result<()> {
         cache,
         worker,
         fetcher,
+        ml_bridge,
+        telemetry,
     };
 
     let app = Router::new()
@@ -90,15 +113,14 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn locate_worker_script() -> PathBuf {
-    // Check CWD first, then executable directory parents
-    let direct = PathBuf::from("scripts/search_worker.py");
+fn locate_worker_script(name: &str) -> PathBuf {
+    let direct = PathBuf::from("scripts").join(name);
     if direct.exists() {
         return direct;
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
-            let cand = anc.join("scripts").join("search_worker.py");
+            let cand = anc.join("scripts").join(name);
             if cand.exists() {
                 return cand;
             }
@@ -122,6 +144,7 @@ async fn find_handler(
         );
     }
 
+    let started = std::time::Instant::now();
     let results = search::handle_find(
         &req,
         state.fetcher.clone(),
@@ -137,6 +160,27 @@ async fn find_handler(
     {
         resp.results.pop();
     }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    state.telemetry.record(&TelemetryRecord {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        endpoint: "/find".to_string(),
+        task_id: None,
+        original_query: req.query.clone(),
+        role: req.role.clone(),
+        search_provider: if req.source.is_some() { Some("site_search".to_string()) } else { Some("multi_source".to_string()) },
+        candidate_urls: resp.results.iter().map(|r| r.url.clone()).collect(),
+        selected_url: resp.results.first().map(|r| r.url.clone()),
+        source_trust: resp.results.first().map(|r| r.trust),
+        content_date: resp.results.first().and_then(|r| r.date.clone()),
+        extracted_sections: resp.results.len(),
+        selected_slice: None,
+        exact_evidence: None,
+        verification_result: None,
+        token_count: tokens::estimate_tokens(&serde_json::to_string(&resp).unwrap_or_default()),
+        latency_ms: elapsed_ms,
+        failure_origin: if resp.results.is_empty() { Some("1_search".to_string()) } else { None },
+    });
 
     if std::env::var("LAZER_LOG_CALLS").is_ok() {
         let top = resp.results.first().map(|r| r.url.as_str()).unwrap_or("NONE");
@@ -171,6 +215,7 @@ async fn inspect_handler(
         state.fetcher.clone(),
         state.cache.clone(),
         state.worker.clone(),
+        state.ml_bridge.clone(),
     )
     .await
     {
@@ -224,6 +269,7 @@ async fn open_handler(
         );
     }
 
+    let started = std::time::Instant::now();
     match parser::open_slice(
         req.url.trim(),
         req.slice_id.trim(),
@@ -231,6 +277,7 @@ async fn open_handler(
         state.fetcher.clone(),
         state.cache.clone(),
         state.worker.clone(),
+        state.ml_bridge.clone(),
     )
     .await
     {
@@ -247,6 +294,25 @@ async fn open_handler(
                     "Slice content truncated to fit 256 KiB response limit.",
                 ));
             }
+            state.telemetry.record(&TelemetryRecord {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                endpoint: "/open".to_string(),
+                task_id: None,
+                original_query: String::new(),
+                role: state.cache.get_url_role(req.url.trim()).map(|c| c.raw_role),
+                search_provider: None,
+                candidate_urls: vec![],
+                selected_url: Some(req.url.trim().to_string()),
+                source_trust: None,
+                content_date: resp.date.clone(),
+                extracted_sections: 1,
+                selected_slice: Some(resp.slice_id.clone()),
+                exact_evidence: Some(resp.content.chars().take(240).collect()),
+                verification_result: None,
+                token_count: tokens::estimate_tokens(&resp.content),
+                latency_ms: started.elapsed().as_millis() as u64,
+                failure_origin: None,
+            });
             json_response(StatusCode::OK, &resp)
         }
         Ok(None) => json_response(

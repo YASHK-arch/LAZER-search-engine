@@ -1,6 +1,7 @@
-use crate::auth::{account_fingerprint, obtain_session_cookie};
+use crate::auth::{account_fingerprint, fetch_authenticated_with_playwright, is_session_expired, obtain_session_cookie};
 use crate::cache::{EngineCache, FetchedDoc};
 use crate::contract::Account;
+use crate::ml_bridge::MlBridge;
 use crate::search::worker::SearchWorker;
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
@@ -19,10 +20,11 @@ pub struct Fetcher {
     client: Client,
     cache: Arc<EngineCache>,
     worker: Arc<SearchWorker>,
+    ml_bridge: Arc<MlBridge>,
 }
 
 impl Fetcher {
-    pub fn new(cache: Arc<EngineCache>, worker: Arc<SearchWorker>) -> Self {
+    pub fn new(cache: Arc<EngineCache>, worker: Arc<SearchWorker>, ml_bridge: Arc<MlBridge>) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(45))
             .connect_timeout(Duration::from_secs(8))
@@ -33,6 +35,7 @@ impl Fetcher {
             client,
             cache,
             worker,
+            ml_bridge,
         }
     }
 
@@ -122,11 +125,15 @@ impl Fetcher {
             ));
         }
 
-        // If account was provided with only cookie, and it STILL hit a login wall, try form login if login_url is present
-        if doc.login_wall {
+        // If account was provided and hit a login wall / 401 (expired session!), invalidate cached cookie,
+        // try fresh form login, and finally optional Playwright authenticated context if enabled.
+        if is_session_expired(doc.login_wall, doc.status) {
             if let Some(acc) = account {
+                if acc.has_credentials() {
+                    let fp = account_fingerprint(url_str, acc);
+                    self.cache.remove_auth_cookie(&fp);
+                }
                 if !acc.login_url.trim().is_empty() && !acc.username.trim().is_empty() {
-                    // Force fresh form login bypassing cookie-only path
                     let mut acc_no_cookie = acc.clone();
                     acc_no_cookie.cookie.clear();
                     if let Some(fresh_cookie) =
@@ -137,6 +144,15 @@ impl Fetcher {
                             .await
                         {
                             doc = d2;
+                        }
+                    }
+                }
+                if doc.login_wall && self.ml_bridge.playwright_enabled() {
+                    if let Some(pw_doc) =
+                        fetch_authenticated_with_playwright(url_str, acc, &self.ml_bridge).await
+                    {
+                        if !pw_doc.login_wall {
+                            doc = pw_doc;
                         }
                     }
                 }

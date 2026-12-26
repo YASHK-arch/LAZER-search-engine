@@ -43,7 +43,19 @@ def _get_primp():
     global _PRIMP_CLIENT
     if _PRIMP_CLIENT is None:
         import primp
-        _PRIMP_CLIENT = primp.Client(impersonate="chrome_131", follow_redirects=True, timeout=14)
+        # Support both primp 0.x (impersonate="chrome_131") and primp 2.x (default/chrome)
+        for kwargs in (
+            {"impersonate": "chrome", "follow_redirects": True, "timeout": 14},
+            {"follow_redirects": True, "timeout": 14},
+            {"impersonate": "chrome_131", "follow_redirects": True, "timeout": 14},
+        ):
+            try:
+                _PRIMP_CLIENT = primp.Client(**kwargs)
+                break
+            except Exception:
+                continue
+        if _PRIMP_CLIENT is None:
+            _PRIMP_CLIENT = primp.Client()
     return _PRIMP_CLIENT
 
 

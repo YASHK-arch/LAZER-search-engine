@@ -1,4 +1,5 @@
 use crate::contract::{FindResult, SliceKind, Warning};
+use crate::roles::RoleContext;
 use dashmap::DashMap;
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,7 @@ pub struct EngineCache {
     parsed: DashMap<String, Timed<ParsedDoc>>,
     slices: DashMap<(String, String), Timed<StoredSlice>>,
     auth_cookies: DashMap<String, Timed<String>>,
+    url_roles: DashMap<String, Timed<RoleContext>>,
     peps_json: DashMap<String, Timed<String>>,
     sec_tickers: DashMap<String, Timed<String>>,
 }
@@ -63,6 +65,7 @@ impl EngineCache {
             parsed: DashMap::new(),
             slices: DashMap::new(),
             auth_cookies: DashMap::new(),
+            url_roles: DashMap::new(),
             peps_json: DashMap::new(),
             sec_tickers: DashMap::new(),
         }
@@ -180,6 +183,37 @@ impl EngineCache {
                 inserted: Instant::now(),
             },
         );
+    }
+
+    pub fn remove_auth_cookie(&self, key: &str) {
+        self.auth_cookies.remove(key);
+    }
+
+    /// Persist role context from `/find` so `/inspect` and `/open` preserve persona awareness
+    /// even though `agent-search/1` omits `role` on `/inspect` and `/open` requests!
+    pub fn record_url_role(&self, url: &str, ctx: RoleContext) {
+        if self.url_roles.len() > 2000 {
+            self.url_roles.clear();
+        }
+        let norm = url.trim().trim_end_matches('/').to_lowercase();
+        self.url_roles.insert(
+            norm,
+            Timed {
+                value: ctx,
+                inserted: Instant::now(),
+            },
+        );
+    }
+
+    pub fn get_url_role(&self, url: &str) -> Option<RoleContext> {
+        let norm = url.trim().trim_end_matches('/').to_lowercase();
+        self.url_roles.get(&norm).and_then(|e| {
+            if e.inserted.elapsed() < self.search_ttl {
+                Some(e.value.clone())
+            } else {
+                None
+            }
+        })
     }
 
     pub fn get_peps_json(&self) -> Option<String> {

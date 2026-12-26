@@ -38,8 +38,10 @@ pub async fn handle_find(
     // 1. If benchmark test-site `source.search_url` is provided, search that site directly!
     if let Some(src) = &req.source {
         if !src.search_url.trim().is_empty() {
-            return site_search::search_benchmark_site(
+            let hits = site_search::search_benchmark_site(
                 fetcher,
+                cache.clone(),
+                worker.clone(),
                 src.search_url.trim(),
                 query,
                 req.role.as_deref(),
@@ -47,6 +49,15 @@ pub async fn handle_find(
                 req.account.as_ref(),
             )
             .await;
+            if let Some(r) = req.role.as_deref() {
+                if !r.trim().is_empty() {
+                    let ctx = crate::roles::RoleContext::from_role_and_query(r, query);
+                    for res in &hits {
+                        cache.record_url_role(&res.url, ctx.clone());
+                    }
+                }
+            }
+            return hits;
         }
     }
 
@@ -154,6 +165,27 @@ pub async fn handle_find(
         }
     }
 
+    // Optional SearCrawl local HTTP fallback (Phase 10 — only when SEARCRAWL_URL is set & hits are sparse!)
+    if candidates.len() < 2 {
+        let sc = crate::searcrawl::SearCrawlClient::from_env();
+        if sc.is_configured() {
+            for (idx, h) in sc.search_fallback(&web_query, 8).await.into_iter().enumerate() {
+                let norm = normalize_url_key(&h.url);
+                if seen.insert(norm) {
+                    candidates.push(Candidate {
+                        url: h.url,
+                        title: h.title,
+                        snippet: h.snippet,
+                        date: None,
+                        source: "searcrawl".to_string(),
+                        base_trust: 0.74,
+                        extra_boost: (8.0 - idx as f64).max(0.0),
+                    });
+                }
+            }
+        }
+    }
+
     // Merge Wikipedia results (great for multi-hop, Olympics, World Cup, Census, general reference)
     // Skip Wikipedia when role is enterprise finance/engineering/security OR when authoritative release/spec sources already matched!
     let suppress_wiki = has_official_release_or_spec
@@ -181,6 +213,16 @@ pub async fn handle_find(
         req.role.as_deref(),
         req.freshness.as_ref(),
     );
+
+    // P1 — Blocker 9: Record role context per returned URL so `/inspect` & `/open` retain role!
+    if let Some(r) = req.role.as_deref() {
+        if !r.trim().is_empty() {
+            let ctx = crate::roles::RoleContext::from_role_and_query(r, query);
+            for res in &results {
+                cache.record_url_role(&res.url, ctx.clone());
+            }
+        }
+    }
 
     if !results.is_empty() {
         cache.put_search(cache_key, results.clone());

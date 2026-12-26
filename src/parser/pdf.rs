@@ -1,5 +1,6 @@
 use crate::cache::StoredSlice;
 use crate::contract::{SliceKind, Warning};
+use crate::ml_bridge::MlBridge;
 use crate::parser::dates::safe_prefix;
 use crate::search::worker::SearchWorker;
 use crate::tokens::estimate_tokens;
@@ -7,11 +8,55 @@ use base64::Engine as _;
 
 pub async fn parse_pdf_document(
     worker: &SearchWorker,
+    ml_bridge: &MlBridge,
     bytes: &[u8],
     date: Option<String>,
     base_warnings: &[Warning],
 ) -> Vec<StoredSlice> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+
+    // Phase 8 — Optional selective Docling fallback for complex PDFs/tables/charts
+    // (only triggered when LAZER_DOCLING=1 so default path stays ultra-fast!)
+    if ml_bridge.docling_enabled() {
+        if let Ok(doc_res) = ml_bridge.docling_extract_pdf(&b64).await {
+            let mut d_slices = Vec::new();
+            for tbl in doc_res.tables {
+                if !tbl.markdown.trim().is_empty() {
+                    let page_lbl = tbl.page.map(|p| format!("p.{}", p)).unwrap_or_else(|| "PDF".to_string());
+                    d_slices.push(StoredSlice {
+                        slice_id: format!("docling-table-{}", tbl.index),
+                        kind: SliceKind::Table,
+                        title: format!("Table {} ({}, Docling)", tbl.index, page_lbl),
+                        tokens: estimate_tokens(&tbl.markdown),
+                        content: tbl.markdown,
+                        date: date.clone(),
+                        warnings: base_warnings.to_vec(),
+                    });
+                }
+            }
+            if !doc_res.markdown.trim().is_empty() {
+                for (i, ch) in crate::parser::html::chunk_paragraphs(&doc_res.markdown, 420)
+                    .into_iter()
+                    .take(20)
+                    .enumerate()
+                {
+                    d_slices.push(StoredSlice {
+                        slice_id: format!("docling-sec-{}", i + 1),
+                        kind: SliceKind::Section,
+                        title: format!("Document Section {} (Docling)", i + 1),
+                        tokens: estimate_tokens(&ch),
+                        content: ch,
+                        date: date.clone(),
+                        warnings: base_warnings.to_vec(),
+                    });
+                }
+            }
+            if !d_slices.is_empty() {
+                return d_slices;
+            }
+        }
+    }
+
     let Ok(res) = worker.extract_pdf(&b64, 18).await else {
         return Vec::new();
     };
