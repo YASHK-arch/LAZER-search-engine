@@ -60,6 +60,30 @@ pub async fn fetch_wikidata_facts(
     if entity_name.len() < 3 || entity_name.len() > 80 {
         return None;
     }
+    let en_low = entity_name.to_lowercase();
+    if matches!(
+        en_low.as_str(),
+        "mission"
+            | "overview"
+            | "history"
+            | "about"
+            | "home"
+            | "index"
+            | "pricing"
+            | "limits"
+            | "security"
+            | "documentation"
+            | "docs"
+            | "introduction"
+            | "summary"
+            | "facts"
+            | "biography"
+            | "features"
+            | "faq"
+            | "faqs"
+    ) {
+        return None;
+    }
 
     let cache_key = format!("wd::{}", entity_name.to_lowercase());
     if let Some(cached) = cache.get_wikidata(&cache_key) {
@@ -237,12 +261,16 @@ pub fn filter_wikidata_facts(lines: Vec<String>, query: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in lines {
         let ll = line.to_lowercase();
+        // Drop unresolved raw Wikidata Q-IDs like "Father: Q134067774"
+        if ll.contains(": q") && line.split(": Q").nth(1).map(|s| s.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)).unwrap_or(false) {
+            continue;
+        }
         let keep = if ll.contains("date of death") {
             wants_death
         } else if ll.contains("award received") {
-            true
+            wants_award
         } else if ll.contains("father:") || ll.contains("mother:") || ll.contains("spouse:") || ll.contains("child:") {
-            true
+            wants_family
         } else if ll.contains("designed by") || ll.contains("architect") || ll.contains("creator") || ll.contains("named after") {
             true
         } else if ll.contains("date of birth") || ll.contains("place of birth") {

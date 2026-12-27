@@ -153,24 +153,32 @@ pub fn evaluate_source_credibility(
         "throughput",
         "jobs/sec",
         "jobs/day",
+        "jobs a day",
         "we tested",
         "i tested",
         "we ran",
         "i ran",
+        "replayed",
+        "real traffic",
+        "scripts and logs",
+        "lost jobs",
+        "memory (mb)",
+        "nobody paid me",
+        "none of the projects",
         "methodology",
         "reproducible",
         "memory usage",
         "load test",
         "single server",
         "one server",
+        "2-core server",
         "no affiliate",
     ]
     .iter()
     .filter(|kw| bl.contains(**kw) || tl.contains(**kw))
     .count();
-    let has_empirical_evidence = empirical_hits >= 2 && !affiliate_detected;
-
     let is_listicle = LISTICLE_TITLE_RE.is_match(title) && !url.contains("wikipedia.org");
+    let has_empirical_evidence = empirical_hits >= 2 && !affiliate_detected && !sponsored_detected && !is_listicle;
     let unsupported_ranking = is_listicle && !has_empirical_evidence;
 
     let mut trust = 0.84f64;

@@ -165,13 +165,13 @@ pub fn lane_keywords(lane: &RoleLane, raw_role: &str) -> Vec<String> {
             // Add lightweight semantic neighbor cues for common descriptive concepts
             let rl = raw_role.to_lowercase();
             if rl.contains("disaster") || rl.contains("relief") || rl.contains("emergency") {
-                terms.extend(["emergency", "shelter", "crisis", "evacuation", "humanitarian", "aid", "supply", "deployment"].into_iter().map(String::from));
+                terms.extend(["emergency", "shelter", "crisis", "evacuation", "humanitarian", "aid", "supply", "deployment", "urgent", "logistical", "portable"].into_iter().map(String::from));
             }
             if rl.contains("festival") || rl.contains("open-air") || rl.contains("concert") || rl.contains("event") {
-                terms.extend(["festival", "crowd", "vendor", "catering", "outdoor", "permit", "stage", "throughput", "volume"].into_iter().map(String::from));
+                terms.extend(["festival", "crowd", "crowds", "vendor", "catering", "outdoor", "permit", "stage", "throughput", "volume", "high-demand", "modular"].into_iter().map(String::from));
             }
             if rl.contains("cooking course") || rl.contains("community") || rl.contains("education") || rl.contains("training") {
-                terms.extend(["class", "workshop", "teaching", "curriculum", "learners", "students", "nutrition", "school", "kitchen"].into_iter().map(String::from));
+                terms.extend(["training", "culinary", "hands-on", "class", "workshop", "teaching", "curriculum", "learners", "students", "nutrition", "school", "kitchen", "development", "initiatives"].into_iter().map(String::from));
             }
             terms
         }
@@ -245,6 +245,12 @@ pub fn slice_role_bonus(ctx: &RoleContext, slice_title: &str, slice_content: &st
             }
             if cl.contains("2 million requests free") || cl.contains("vcpu-seconds free") || cl.contains("gib-seconds free") || cl.contains("10 million included") || cl.contains("one million requests and 400,000") || cl.contains("360,000 gib-seconds") {
                 bonus += 48.0;
+            }
+            if cl.contains("requests-based billing") || cl.contains("180,000 vcpu-seconds") {
+                bonus += 55.0;
+            }
+            if cl.contains("instance-based billing") && !fq.contains("instance-based") {
+                bonus -= 40.0;
             }
             if cl.contains("minimum charge of $5") || cl.contains("minimum charge of $ 5") || cl.contains("workers paid plan includes") {
                 bonus += 52.0;

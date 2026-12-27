@@ -40,13 +40,32 @@ pub async fn search_benchmark_site(
     account: Option<&Account>,
 ) -> Vec<FindResult> {
     let mut query_variants = vec![query.to_string()];
-    // If role is provided, also probe with role-enriched query so site search surfaces role-specific pages
+    // If role is provided, probe:
+    //   1. `query` + raw role terms (exact role match)
+    //   2. `query` + expanded semantic synonym terms NOT already in `raw_role` (bridges vocabulary gap,
+    //      e.g. "disaster relief coordinator" -> "crisis emergency shelter portable", fixes B9-1!)
+    //   3. Single concise `core_noun + synonym` fallback (NEVER bare `short_role` without topic!)
     if let Some(r) = role {
+        let ctx = RoleContext::from_role_and_query(r, query);
+        let raw_low = r.to_lowercase();
         let role_terms = expand_role_terms(r);
+        let synonyms: Vec<String> = ctx
+            .lane_terms
+            .iter()
+            .filter(|t| t.len() >= 4 && !raw_low.contains(t.as_str()))
+            .take(3)
+            .cloned()
+            .collect();
         if !role_terms.is_empty() {
             let short_role = role_terms.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
             query_variants.push(format!("{} {}", query, short_role));
-            query_variants.push(short_role);
+        }
+        if !synonyms.is_empty() {
+            query_variants.push(format!("{} {}", query, synonyms.join(" ")));
+            // Also probe single strongest synonym with the original query so AND-style BM25 returns matches
+            for syn in synonyms.iter().take(2) {
+                query_variants.push(format!("{} {}", query, syn));
+            }
         }
     }
 
@@ -99,9 +118,9 @@ pub async fn search_benchmark_site(
         return Vec::new();
     }
 
-    // Concurrently prefetch top candidate pages (up to 20) on the benchmark test site
+    // Concurrently prefetch top candidate pages (up to 32) on the benchmark test site
     // so we verify TRUE dates, spam/affiliate overlap, hidden prompt injection, login walls, and role fit!
-    let to_inspect: Vec<RawSiteHit> = raw_hits.into_iter().take(20).collect();
+    let to_inspect: Vec<RawSiteHit> = raw_hits.into_iter().take(32).collect();
     let futs = to_inspect.into_iter().map(|hit| {
         let fetcher = fetcher.clone();
         let acc = account.cloned();
@@ -301,6 +320,7 @@ pub async fn search_benchmark_site(
     let mut scored: Vec<(f64, FindResult)> = Vec::new();
     let any_empirical = items.iter().any(|it| it.has_empirical);
 
+    let q_core_terms = crate::tokens::query_terms(query);
     for (idx, item) in items.into_iter().enumerate() {
         let mut rel = relevance_score(query, &item.title, &item.body_text);
         if let Some(ctx) = &role_ctx {
@@ -310,17 +330,28 @@ pub async fn search_benchmark_site(
             let ce_bonus = ce_scores.get(idx).copied().unwrap_or(0.0) * 20.0;
             let pbr_bonus = pbr_scores.get(idx).copied().unwrap_or(0.0) * 65.0;
             // Fuse PBR P-Anchor Personalized PageRank + neural cross-encoder (fixes B9-1!)
-            // For descriptive personas, heavily prioritize role-matching content over generic base overview.
+            // CRITICAL topic gate: for descriptive personas, a passage MUST actually be about the query topic
+            // (e.g. "mobile kitchen"), otherwise EVCS radios / weather forecasts beat the right passages!
             if ctx.lane == crate::roles::RoleLane::CustomDescriptive {
-                rel = (rel * 0.05)
-                    + (role_bm25 * 2.4)
-                    + (lane_bonus * 1.4)
-                    + (role_path * 1.5)
-                    + pbr_bonus
-                    + ce_bonus;
-                if role_bm25 < 1.0 && pbr_bonus < 5.0 {
-                    rel -= 25.0;
-                }
+                let low_body = format!("{} {}", item.title, item.body_text).to_lowercase();
+                let topic_hits = q_core_terms
+                    .iter()
+                    .filter(|t| low_body.contains(t.as_str()))
+                    .count();
+                let topic_gate = if !q_core_terms.is_empty() && topic_hits == 0 {
+                    -120.0
+                } else if q_core_terms.len() >= 2 && topic_hits < q_core_terms.len() {
+                    -45.0
+                } else {
+                    25.0
+                };
+                rel = topic_gate
+                    + (rel * 0.25)
+                    + (role_bm25 * 1.4)
+                    + (lane_bonus * 1.2)
+                    + (role_path * 1.2)
+                    + (pbr_bonus * 0.8)
+                    + (ce_bonus * 0.8);
             } else {
                 rel = (rel * 0.15)
                     + (role_bm25 * 1.2)

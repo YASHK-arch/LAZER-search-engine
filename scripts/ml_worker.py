@@ -110,7 +110,7 @@ def handle_cross_rerank(req: dict[str, Any]) -> dict[str, Any]:
     docs = [str(d)[:1200] for d in (req.get("documents") or [])]
     if not query or not docs:
         return {"ok": True, "scores": [], "model": RERANK_MODEL_ID}
-    ctx_q = f"Role: {role} | Query: {query}" if role else query
+    ctx_q = f"{role}: {query}" if role else query
     model = _load_reranker()
     pairs = [[ctx_q, d] for d in docs]
     preds = model.predict(pairs)

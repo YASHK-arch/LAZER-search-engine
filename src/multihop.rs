@@ -23,10 +23,12 @@ use std::collections::HashSet;
 static YEAR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b((?:15|16|17|18|19|20)\d{2})\b").unwrap());
 static REL_PROSE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)(named\s+(?:for|after)|designed\s+by|original\s+design|chief\s+engineer|architect|founded\s+(?:in|on)|established\s+(?:in|on)|opened\s+(?:in|on|as)|launched\s+(?:in|on)|dedicated\s+(?:in|on)|born\s+(?:\w+\s+\d{1,2},?\s+|\d{1,2}\s+\w+\s+)?(?:in\s+)?(?:15|16|17|18|19|20)\d{2}|nobel\s+(?:prize|peace|chemistry|physics|medicine|laureate)|shared\s+the\s+.*prize|co-?laureate|jointly\s+with|daughter\s+of|married\s+to|son-in-law|husband|wife|isolat(?:e|ing|ed)\s+radium|synthesis\s+of\s+new\s+radioactive|penicillin|transistor\s+effect|superconductivity|red\s+cross|bcs\s+theory)",
+        r"(?i)(named\s+(?:for|after)|in\s+honor\s+of|designed\s+by|original\s+design|chief\s+engineer|architect|founded\s+(?:in|on)|established\s+(?:in|on)|opened\s+(?:in|on|as)|launched\s+(?:in|on)|dedicated\s+(?:in|on)|born\s+(?:in\s+[a-z][^.,;]{0,30}\s+)?(?:\w+\s+\d{1,2},?\s+|\d{1,2}\s+\w+\s+)?(?:in\s+)?(?:15|16|17|18|19|20)\d{2}|nobel\s+(?:prize|peace|chemistry|physics|medicine|laureate)|shared\s+the\s+.*prize|co-?laureate|jointly\s+with|daughter\s+of|married\s+to|son-in-law|husband|wife|isolat(?:e|ing|ed)\s+radium|synthesis\s+of\s+new\s+radioactive|penicillin|transistor\s+effect|superconductivity|red\s+cross|bcs\s+theory)",
     )
     .unwrap()
 });
+static INFOBOX_BRACKET_PAREN_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(\[\s*\d+\s*\])\s*\)\s*").unwrap());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactNode {
@@ -191,7 +193,8 @@ pub fn build_multihop_facts_slice(
                 continue;
             }
             let field = cols[1];
-            let val = cols[2].trim_start_matches(')').trim();
+            let raw_val = cols[2].trim_start_matches(')').trim();
+            let val = INFOBOX_BRACKET_PAREN_RE.replace_all(raw_val, "$1 ").to_string();
             let fl = field.to_lowercase();
             let ql = query.to_lowercase();
             let is_key_field = fl.contains("born")
@@ -263,13 +266,16 @@ pub fn build_multihop_facts_slice(
         };
         for sent in split_sentences_simple(&s.content) {
             let trimmed = sent.trim();
-            if trimmed.len() < 25 || trimmed.len() > 420 || trimmed.starts_with('#') {
+            if trimmed.len() < 16 || trimmed.len() > 420 || trimmed.starts_with('#') {
                 continue;
             }
             let sl = trimmed.to_lowercase();
             let mut score = loc_bonus;
             if REL_PROSE_RE.is_match(trimmed) {
                 score += 10.0;
+            }
+            if sl.starts_with("born:") || sl.contains("prize motivation:") {
+                score += 18.0;
             }
             if YEAR_RE.is_match(trimmed) {
                 score += 3.5;
@@ -377,6 +383,11 @@ fn split_sentences_simple(text: &str) -> Vec<&str> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\n' || ((b == b'.' || b == b'!' || b == b'?') && (i + 1 >= bytes.len() || bytes[i + 1].is_ascii_whitespace())) {
+            // Avoid splitting after single-letter middle/first initials like "Lyman S." or "I. M."
+            if b == b'.' && i >= 2 && bytes[i - 1].is_ascii_uppercase() && bytes[i - 2].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
             let seg = &text[start..=i.min(text.len().saturating_sub(1))];
             if seg.trim().len() >= 20 {
                 out.push(seg);

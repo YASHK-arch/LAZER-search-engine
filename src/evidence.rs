@@ -253,13 +253,13 @@ fn holding_signal_boost(query: &str, sentence: &str) -> f64 {
     if (ql.contains("rfc 9110") || ql.contains("transformed")) && (sl.contains("203") || sl.contains("non-authoritative") || sl.contains("transformation")) {
         boost += 26.0;
         if sl.contains("203") && sl.contains("non-authoritative") {
-            boost += 30.0;
+            boost += 45.0;
         }
         if sl.contains("transforming prox") || sl.contains("content transformation") || sl.contains("applied a transformation") {
             boost += 24.0;
         }
-        if sl.contains("put") && sl.contains("etag") && !ql.contains("put") {
-            boost -= 28.0;
+        if sl.contains("incremental delivery") || (sl.contains("put") && sl.contains("etag") && !ql.contains("put")) {
+            boost -= 40.0;
         }
     }
     if (ql.contains("rfc 9111") || ql.contains("heuristic")) && (sl.contains("10%") || sl.contains("must not use heuristics")) {
