@@ -173,12 +173,15 @@ pub fn verify_numbers_dates_units(claim: &str, sentence: &str) -> (f64, Option<S
     }
 
     let c_neg = NEGATION_RE.is_match(claim);
-    // Avoid false negation flags on additive idioms like "not only ... but" / "not merely ... but" (A2-08 Phillips!).
+    // Avoid false negation flags on additive/epistemic idioms like "not only ... but" / "often not immediately" (A2-08 Phillips!).
     let s_clean = sentence
         .to_lowercase()
         .replace("not only", "")
         .replace("not merely", "")
-        .replace("no longer", "");
+        .replace("no longer", "")
+        .replace("not immediately", "")
+        .replace("not always", "")
+        .replace("often not", "");
     let s_neg_count = NEGATION_RE.find_iter(&s_clean).count();
     let s_neg = s_neg_count % 2 == 1;
     let semantic_reversal = (claim.to_lowercase().contains("can be assured")
@@ -477,7 +480,13 @@ pub async fn build_verified_evidence_slice(
 
     // Format compact agent-facing output (omits verbose internal hashes/offsets/confidence labels
     // while keeping full 11-field `EvidenceSpan` returned alongside the slice!).
-    let mut out = format!("# Verified Evidence ({})\n\n", page_title);
+    let mut out = if (url.to_lowercase().ends_with(".pdf") && url.to_lowercase().contains(".gov"))
+        || url.to_lowercase().contains("static.case.law/")
+    {
+        format!("# Verified Evidence ({})\nSource: {}\n\n", page_title, url)
+    } else {
+        format!("# Verified Evidence ({})\n\n", page_title)
+    };
     for (i, sp) in spans.iter().enumerate() {
         let tag = if sp.verification_result == "contradiction" {
             "[CONTRADICTION] "

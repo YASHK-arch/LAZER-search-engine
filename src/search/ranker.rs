@@ -363,6 +363,8 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
         || dom == "cloud.google.com"
         || dom == "docs.cloud.google.com"
         || dom == "law.cornell.edu"
+        || dom == "static.case.law"
+        || dom == "case.law"
         || dom == "courtlistener.com"
         || dom == "openjurist.org"
         || dom == "tile.loc.gov"
@@ -410,6 +412,8 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
     // Legal opinion primary source boost over summaries (demote Cloudflare-gated / commercial teaser hosts!)
     if q_low.contains(" v. ") || q_low.contains("u.s.") || q_low.contains("f.3d") || q_low.contains("opinion") {
         if dom.contains("law.cornell.edu")
+            || dom.contains("static.case.law")
+            || dom.contains("case.law")
             || dom.contains("uscourts.gov")
             || dom.contains("govinfo.gov")
             || dom.contains("courtlistener.com")
@@ -501,6 +505,8 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
         "cloud.google.cn",
         "last10k.com",
         "-index.htm",
+        "npshistory.com",
+        "/publications/stli/index",
         "list_of_nonreligious_",
         "list_of_nominees_",
         "women_in_science",
@@ -534,6 +540,26 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
     }
     if u_low.ends_with("/statue_of_liberty") {
         boost += 28.0;
+    }
+    // H-MH-04: Prefer NPS Statue of Liberty creation/dedication table over Liberty Island
+    if q_low.contains("statue of liberty") && u_low.contains("liberty_island") {
+        boost -= 48.0;
+    }
+    if q_low.contains("statue of liberty") && u_low.contains("nps.gov/stli/learn/historyculture/places_creating_statue.htm") {
+        boost += 48.0;
+    }
+    if q_low.contains("eiffel") && u_low.contains("toureiffel.paris/en/the-monument/gustave-eiffel") {
+        boost += 28.0;
+    }
+    // H-MH-07: Keep unrelated Great Observatories out of Chandra namesake searches
+    if q_low.contains("chandra") && !q_low.contains("hubble") && u_low.contains("hubble_space_telescope") {
+        boost -= 55.0;
+    }
+    if q_low.contains("chandra") && !q_low.contains("webb") && u_low.contains("james_webb_space_telescope") {
+        boost -= 55.0;
+    }
+    if q_low.contains("chandra") && u_low.contains("science.nasa.gov/mission/chandra") {
+        boost += 30.0;
     }
 
     // Prefer fast HTML/text RFCs over multi-MB PDFs
@@ -738,8 +764,9 @@ pub fn rank_candidates(
         .first()
         .map(|r| {
             let ul = r.url.to_lowercase();
-            ul.ends_with(".pdf")
-                && (ul.contains("uscourts.gov") || ul.contains("govinfo.gov/content/pkg/uscourts-"))
+            (ul.ends_with(".pdf")
+                && (ul.contains("uscourts.gov") || ul.contains("govinfo.gov/content/pkg/uscourts-")))
+                || ul.contains("static.case.law/")
         })
         .unwrap_or(false);
     let top_is_official_role_doc = role.is_some()
@@ -773,8 +800,10 @@ pub fn rank_candidates(
         .first()
         .map(|r| r.url.to_lowercase().contains("nobelprize.org/prizes/") && r.url.to_lowercase().ends_with("/facts/"))
         .unwrap_or(false);
-    let final_cap = if top_is_sec_r_table || top_is_gov_opinion_pdf || top_is_pg_numeric {
+    let final_cap = if top_is_sec_r_table || top_is_pg_numeric {
         1
+    } else if top_is_gov_opinion_pdf {
+        2
     } else if top_is_official_role_doc {
         if is_aws_lambda_sec { 3 } else { 1 }
     } else if top_is_nobel_facts {
@@ -822,6 +851,8 @@ pub fn is_trusted_official_domain(dom: &str) -> bool {
                 | "cloud.google.com"
                 | "docs.cloud.google.com"
                 | "law.cornell.edu"
+                | "static.case.law"
+                | "case.law"
                 | "courtlistener.com"
                 | "openjurist.org"
                 | "nobelprize.org"

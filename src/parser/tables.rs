@@ -104,6 +104,24 @@ pub fn parse_html_table(
         .next()
         .map(|c| clean_cell_text(&c.text().collect::<Vec<_>>().join(" ")))
         .unwrap_or_default();
+    let caption = if caption.is_empty() {
+        // DocBook / PostgreSQL docs wrap tables in `<div class="table"><p class="title"><strong>Table 8.2. ...</strong></p><div class="table-contents"><table ...>`
+        let mut docbook_cap = String::new();
+        for anc in table.ancestors().take(3) {
+            if let Some(el) = ElementRef::wrap(anc) {
+                let cls = el.value().attr("class").unwrap_or("");
+                if el.value().name() == "div" && cls.split_whitespace().any(|c| c == "table") {
+                    if let Some(t_el) = el.select(&Selector::parse("p.title").unwrap()).next() {
+                        docbook_cap = clean_cell_text(&t_el.text().collect::<Vec<_>>().join(" "));
+                        break;
+                    }
+                }
+            }
+        }
+        docbook_cap
+    } else {
+        caption
+    };
 
     // Build 2D grid with rowspan/colspan expansion
     let mut grid: Vec<Vec<String>> = Vec::new();
@@ -179,19 +197,33 @@ pub fn parse_html_table(
                 .clamp(1, 30);
 
             let mut text = clean_cell_text(&cell.text().collect::<Vec<_>>().join(" "));
-            // Preserve important release/announcement/log links inside table cells (Ruby/SQLite/Django/Go/ACL)
+            // Preserve important release/announcement/legal/ordinance links inside table cells
             if let Ok(a_sel) = Selector::parse("a[href]") {
                 for a in cell.select(&a_sel) {
                     if let Some(href) = a.value().attr("href") {
                         let hl = href.to_lowercase();
-                        if hl.contains("releaselog")
-                            || hl.contains("/releases/")
-                            || hl.contains("/news/")
-                            || hl.contains("/blog/")
-                            || hl.contains("acl-long")
-                            || hl.contains("announcement")
+                        if !hl.starts_with('#')
+                            && !hl.starts_with("javascript:")
+                            && (hl.contains("releaselog")
+                                || hl.contains("/releases/")
+                                || hl.contains("/news/")
+                                || hl.contains("/blog/")
+                                || hl.contains("acl-long")
+                                || hl.contains("announcement")
+                                || hl.contains("ordinance")
+                                || hl.contains("amend")
+                                || hl.contains("suspend")
+                                || hl.contains("repeal")
+                                || hl.contains("gazette")
+                                || hl.contains("statute")
+                                || hl.contains("register")
+                                || hl.contains("/notice")
+                                || hl.contains("/order")
+                                || hl.contains("/bylaw")
+                                || hl.contains("/regulation")
+                                || hl.contains("/act/"))
                         {
-                            if !text.contains(href) && href.len() < 120 {
+                            if !text.contains(href) && href.len() < 160 {
                                 text.push_str(&format!(" ({})", href));
                                 break;
                             }

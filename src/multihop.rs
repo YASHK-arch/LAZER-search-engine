@@ -198,7 +198,8 @@ pub fn build_multihop_facts_slice(
             let fl = field.to_lowercase();
             let ql = query.to_lowercase();
             let is_key_field = fl.contains("born")
-                || (fl.contains("died") && (ql.contains("died") || ql.contains("death") || ql.contains("age")))
+                || fl.contains("died")
+                || fl.contains("death")
                 || fl.contains("founded")
                 || fl.contains("established")
                 || fl.contains("opened")
@@ -327,10 +328,12 @@ pub fn build_multihop_facts_slice(
         content.push('\n');
     }
 
-    // SearchClaw PlanCompletenessTracker: compact sub-task coverage line
+    // SearchClaw PlanCompletenessTracker: compact sub-task coverage line (only when >0 satisfied so partial-hop pages don't look broken)
     let cov = crate::searchclaw::check_subtask_coverage(&graph.sub_questions, &content);
     let satisfied = cov.iter().filter(|(ok, _)| *ok).count();
-    content.push_str(&format!("\nSub-task coverage: {}/{}\n", satisfied, cov.len()));
+    if satisfied > 0 {
+        content.push_str(&format!("\nSub-task coverage: {}/{}\n", satisfied, cov.len()));
+    }
 
     let slice = StoredSlice {
         slice_id: "multihop-facts".to_string(),
@@ -387,6 +390,19 @@ fn split_sentences_simple(text: &str) -> Vec<&str> {
             if b == b'.' && i >= 2 && bytes[i - 1].is_ascii_uppercase() && bytes[i - 2].is_ascii_whitespace() {
                 i += 1;
                 continue;
+            }
+            // Avoid splitting after common month/title abbreviations like "Dec. 18, 2003" or "Dr. Smith"
+            if b == b'.' {
+                let prefix_low = text[start..i].to_lowercase();
+                let last_word = prefix_low.split_whitespace().last().unwrap_or("");
+                if matches!(
+                    last_word,
+                    "jan" | "feb" | "mar" | "apr" | "jun" | "jul" | "aug" | "sep" | "sept" | "oct" | "nov" | "dec"
+                        | "dr" | "mr" | "mrs" | "ms" | "prof" | "st" | "jr" | "sr" | "vs" | "no" | "vol" | "ed" | "approx" | "ca"
+                ) {
+                    i += 1;
+                    continue;
+                }
             }
             let seg = &text[start..=i.min(text.len().saturating_sub(1))];
             if seg.trim().len() >= 20 {
