@@ -5,3 +5,26 @@
 .DS_Store
 
 experimentations.md
+
+# Logs
+*.log
+*.log.*
+logs/
+**/*.log
+**/*.log.*
+
+# Temp files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*.swn
+*~
+*.orig
+tmp/
+temp/
+.tmp/
+.temp/
+~$*
+Thumbs.db.tmp

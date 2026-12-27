@@ -158,6 +158,13 @@ async fn resolve_company_cik(
         ("target", "TGT"),
         ("oracle", "ORCL"),
         ("cisco", "CSCO"),
+        ("visa", "V"),
+        ("mastercard", "MA"),
+        ("paypal", "PYPL"),
+        ("square", "XYZ"),
+        ("block inc", "XYZ"),
+        ("nvidia", "NVDA"),
+        ("coca-cola", "KO"),
         ("netflix", "NFLX"),
         ("adobe", "ADBE"),
         ("salesforce", "CRM"),
@@ -166,7 +173,6 @@ async fn resolve_company_cik(
         ("exxon", "XOM"),
         ("chevron", "CVX"),
         ("pfizer", "PFE"),
-        ("coca-cola", "KO"),
         ("pepsico", "PEP"),
         ("nike", "NKE"),
         ("disney", "DIS"),
@@ -176,8 +182,17 @@ async fn resolve_company_cik(
         ("general motors", "GM"),
     ];
 
+    let q_words: std::collections::HashSet<&str> = q_clean
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
     for (alias, ticker) in known_aliases {
-        if q_low.contains(alias) {
+        let matched = if alias.contains(' ') || alias.contains('&') || alias.contains('-') {
+            q_low.contains(alias)
+        } else {
+            q_words.contains(alias)
+        };
+        if matched {
             if let Some(entry) = map.values().find(|e| e.ticker.eq_ignore_ascii_case(ticker)) {
                 return Some((entry.cik_str, entry.title.clone()));
             }

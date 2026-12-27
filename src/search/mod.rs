@@ -121,7 +121,7 @@ pub async fn handle_find(
         || off_res.iter().any(|c| {
             matches!(
                 c.source.as_str(),
-                "rfc_editor" | "iana" | "peps_index" | "official_docs" | "acl_anthology" | "cornell_lii" | "nobel_laureate_wiki" | "nobel_facts_official"
+                "rfc_editor" | "iana" | "peps_index" | "official_docs" | "acl_anthology" | "cornell_lii" | "harvard_cap" | "nobel_facts_official"
             )
         });
 

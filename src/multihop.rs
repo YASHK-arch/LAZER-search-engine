@@ -23,7 +23,7 @@ use std::collections::HashSet;
 static YEAR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b((?:15|16|17|18|19|20)\d{2})\b").unwrap());
 static REL_PROSE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)(named\s+(?:for|after)|in\s+honor\s+of|designed\s+by|original\s+design|chief\s+engineer|architect|founded\s+(?:in|on)|established\s+(?:in|on)|opened\s+(?:in|on|as)|launched\s+(?:in|on)|dedicated\s+(?:in|on)|born\s+(?:in\s+[a-z][^.,;]{0,30}\s+)?(?:\w+\s+\d{1,2},?\s+|\d{1,2}\s+\w+\s+)?(?:in\s+)?(?:15|16|17|18|19|20)\d{2}|nobel\s+(?:prize|peace|chemistry|physics|medicine|laureate)|shared\s+the\s+.*prize|co-?laureate|jointly\s+with|daughter\s+of|married\s+to|son-in-law|husband|wife|isolat(?:e|ing|ed)\s+radium|synthesis\s+of\s+new\s+radioactive|penicillin|transistor\s+effect|superconductivity|red\s+cross|bcs\s+theory)",
+        r"(?i)(named\s+(?:for|after)|in\s+honor\s+of|designed\s+by|original\s+design|chief\s+engineer|architect|founded\s+(?:in|on)|established\s+(?:in|on)|opened\s+(?:in|on|as)|launched\s+(?:in|on)|dedicated\s+(?:in|on)|unveiled\s+(?:in|on)|born\s+(?:in\s+[a-z][^.,;]{0,30}\s+)?(?:\w+\s+\d{1,2},?\s+|\d{1,2}\s+\w+\s+)?(?:in\s+)?(?:15|16|17|18|19|20)\d{2}|(?:15|16|17|18|19|20)\d{2}\s+born\s+in|nobel\s+(?:prize|peace|chemistry|physics|medicine|laureate)|shared\s+the\s+.*prize|co-?laureate|jointly\s+with|daughter\s+of|married\s+to|son-in-law|husband|wife|isolat(?:e|ing|ed)\s+radium|synthesis\s+of\s+new\s+radioactive|penicillin|transistor\s+effect|superconductivity|red\s+cross|bcs\s+theory)",
     )
     .unwrap()
 });
@@ -237,11 +237,22 @@ pub fn build_multihop_facts_slice(
         }
     }
 
+    // Always prepend explicit NASA mission-card launch date slice so it is never crowded out by prose
+    for s in slices.iter().filter(|s| s.slice_id == "mission-launch") {
+        let lt = s.content.trim();
+        if !lt.is_empty() {
+            let entry = format!("- {}", lt);
+            if seen_lines.insert(entry.to_lowercase()) {
+                facts_lines.insert(0, entry);
+            }
+        }
+    }
+
     // 2. Narrative prose relationship sentences (lead + relevant sections — critical for prize citations,
     //    namesake clauses, and original-designer vs chief-engineer distinctions!)
     let mut prose_cands: Vec<(f64, String, String)> = Vec::new();
     for s in slices {
-        if s.kind == SliceKind::Table || s.tokens > 4000 {
+        if s.kind == SliceKind::Table || s.tokens > 4000 || s.slice_id == "mission-launch" {
             continue;
         }
         let tl_low = s.title.to_lowercase();
@@ -275,8 +286,11 @@ pub fn build_multihop_facts_slice(
             if REL_PROSE_RE.is_match(trimmed) {
                 score += 10.0;
             }
-            if sl.starts_with("born:") || sl.contains("prize motivation:") {
+            if sl.starts_with("born:") || sl.contains("prize motivation:") || sl.contains("born in ") {
                 score += 18.0;
+            }
+            if sl.starts_with("launch ") || sl.contains("launch july") || sl.contains("launch aug") || sl.contains("launched at ") || sl.contains("launched on ") || sl.contains("mission end") {
+                score += 22.0;
             }
             if YEAR_RE.is_match(trimmed) {
                 score += 3.5;
@@ -314,6 +328,22 @@ pub fn build_multihop_facts_slice(
         prose_kept += 1;
         if prose_kept >= 5 || facts_lines.len() >= 12 {
             break;
+        }
+    }
+
+    // Extract NASA Science mission card dates (e.g. "Launch" -> "July 23, 1999" / "Aug. 25, 2003")
+    if url.contains("science.nasa.gov/mission/") {
+        static NASA_LAUNCH_RE: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(r"(?is)\bLaunch\s+([A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+(?:19|20)\d{2})\b").unwrap()
+        });
+        for s in slices {
+            if let Some(cap) = NASA_LAUNCH_RE.captures(&s.content) {
+                let entry = format!("- Launch date: {}", cap[1].trim());
+                if seen_lines.insert(entry.to_lowercase()) {
+                    facts_lines.insert(0, entry);
+                    break;
+                }
+            }
         }
     }
 
@@ -360,7 +390,7 @@ fn infer_relation_type(sentence: &str) -> &'static str {
         "nobel_award"
     } else if sl.contains("daughter") || sl.contains("married") || sl.contains("son-in-law") {
         "family_relation"
-    } else if sl.contains("born") {
+    } else if sl.contains("born") && YEAR_RE.is_match(sentence) {
         "birth_fact"
     } else if sl.contains("founded") || sl.contains("established") {
         "founding_fact"

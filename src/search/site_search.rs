@@ -73,15 +73,17 @@ pub async fn search_benchmark_site(
     let is_rule_query = role.is_none()
         && (q_low_probe.contains("limit")
             || q_low_probe.contains("maximum")
-            || q_low_probe.contains("deposit")
             || q_low_probe.contains("ordinance")
             || q_low_probe.contains("statute")
             || q_low_probe.contains("register")
             || q_low_probe.contains("amend")
-            || q_low_probe.contains("suspend"));
+            || q_low_probe.contains("suspend")
+            || q_low_probe.contains("repeal")
+            || q_low_probe.contains("certificate")
+            || q_low_probe.contains("notice"));
     if is_rule_query {
-        // Probe short entity + statutory amendment/suspension/notice/order terms so AND/BM25 search APIs
-        // surface amending/suspending/future-change documents that omit words like "furnished flat"!
+        // Probe concise, domain-agnostic amendment/suspension/notice/order terms so AND/BM25 search
+        // APIs surface superseding or modifying notices that omit phrasing from the base query.
         let entity_words: Vec<&str> = query
             .split_whitespace()
             .filter(|w| w.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false))
@@ -90,46 +92,21 @@ pub async fn search_benchmark_site(
         let ent = entity_words.join(" ");
         if !ent.is_empty() {
             query_variants.push(ent.clone());
-            for kw in ["amendment", "suspension", "ordinance", "notice", "order", "effective", "repeal", "gazette"] {
+            for kw in ["amendment", "suspension", "notice", "order", "effective", "repeal"] {
                 query_variants.push(format!("{} {}", ent, kw));
             }
         }
-        for kw in [
-            "", "amendment", "suspension", "ordinance", "repeal", "interim order", "gazette",
-            "deposit", "tenancies", "statute", "s31", "s32", "2024", "2025", "2026", "2027",
-            "furnished", "flat", "weeks", "freeze", "pause", "waive", "defer", "schedule",
-        ] {
+        for kw in ["amendment", "suspension", "notice", "order", "repeal", "register"] {
             query_variants.push(kw.to_string());
         }
     }
 
     let mut raw_hits: Vec<RawSiteHit> = Vec::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
-    let mut logged_json_keys = false;
 
     for qv in &query_variants {
         let req_url = build_site_search_url(search_url, qv);
         if let Ok(doc) = fetcher.fetch(&req_url, account).await {
-            if is_rule_query && !logged_json_keys && std::env::var("LAZER_LOG_CALLS").is_ok() {
-                let txt_s = String::from_utf8_lossy(&doc.bytes);
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt_s) {
-                    let keys: Vec<String> = val.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-                    let extra_meta: String = val
-                        .as_object()
-                        .map(|m| {
-                            m.iter()
-                                .filter(|(k, v)| k.as_str() != "results" && k.as_str() != "items" && k.as_str() != "hits" && k.as_str() != "pages" && !v.is_array())
-                                .map(|(k, v)| format!("{}={}", k, v))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default();
-                    tracing::info!("SITE_RULE_JSON keys={:?} meta=[{}] url={}", keys, extra_meta, req_url);
-                } else {
-                    tracing::info!("SITE_RULE_JSON non-json ct={} bytes={} url={}", doc.content_type, doc.bytes.len(), req_url);
-                }
-                logged_json_keys = true;
-            }
             let parsed = parse_site_search_response(&doc.final_url, &doc.content_type, &doc.bytes);
             for hit in parsed {
                 let norm = hit.url.trim_end_matches('/').to_string();
@@ -142,17 +119,6 @@ pub async fn search_benchmark_site(
         if role.is_none() && !is_rule_query && raw_hits.len() >= 10 {
             break;
         }
-    }
-    if is_rule_query && std::env::var("LAZER_LOG_CALLS").is_ok() {
-        let non_iir: Vec<String> = raw_hits
-            .iter()
-            .filter(|h| !extract_domain(&h.url).starts_with("iir-"))
-            .map(|h| format!("{} ({:?})", h.url, h.date))
-            .collect();
-        tracing::info!(
-            "SITE_RULE_SEARCH q={:?} variants={} raw_total={} non_iir={:?}",
-            query, query_variants.len(), raw_hits.len(), non_iir
-        );
     }
 
     // Fallback: if querying with query returned 0 hits, try fetching search_url bare (index/sitemap page)
@@ -513,13 +479,27 @@ pub async fn search_benchmark_site(
             0.0
         };
 
+        let low_title_body = format!("{} {}", item.title, item.body_text).to_lowercase();
+        let topic_hits = q_core_terms
+            .iter()
+            .filter(|t| low_title_body.contains(t.as_str()))
+            .count();
+        let topic_relevant = q_core_terms.is_empty()
+            || (q_core_terms.len() <= 2 && topic_hits >= 1)
+            || (q_core_terms.len() >= 3 && topic_hits >= 2);
+        let emp_applies = item.has_empirical && topic_relevant;
+
         let mut trust = 0.85 - item.spam_penalty - dup_pen;
-        if item.has_empirical {
+        if emp_applies {
             trust += 0.14;
             rel += 28.0;
         }
         if item.spam_penalty >= 0.35 || dup_counts[idx] >= 2 {
             rel -= if any_empirical { 55.0 } else { 25.0 };
+        }
+        if !topic_relevant && role.is_none() {
+            // Never let an unrelated empirical/high-trust page hijack a different topic!
+            rel -= 40.0;
         }
         if item.has_injection {
             trust -= 0.12;
@@ -535,40 +515,35 @@ pub async fn search_benchmark_site(
                 rel -= 45.0;
             }
         }
-        // Boost statutory amendment/suspension/commencement pages when query asks for a rule/limit/ordinance (H-FV-01!)
+        // General boost for statutory amendment/suspension/notice/order pages on rule queries (no hardcoded hostnames!)
         if role.is_none() {
             let ql_low = query.to_lowercase();
             let wants_rule = ql_low.contains("limit")
                 || ql_low.contains("maximum")
-                || ql_low.contains("deposit")
                 || ql_low.contains("ordinance")
                 || ql_low.contains("statute")
                 || ql_low.contains("register")
-                || ql_low.contains("amend");
-            if wants_rule {
+                || ql_low.contains("amend")
+                || ql_low.contains("certificate")
+                || ql_low.contains("notice");
+            if wants_rule && topic_relevant {
                 let dom_low = extract_domain(&item.hit.url);
                 let url_low = item.hit.url.to_lowercase();
                 let doc_low = format!("{} {} {}", item.hit.url, item.title, item.body_text).to_lowercase();
-                if ["amend", "suspend", "suspension", "repeal", "interim", "commence", "takes effect", "effective from", "notice of order", "supersed", "gazette"]
+                if ["amend", "suspend", "suspension", "repeal", "interim", "commence", "takes effect", "effective from", "notice of order", "supersed", "gazette", "void"]
                     .iter()
                     .any(|kw| doc_low.contains(kw))
                 {
-                    rel += 22.0;
+                    rel += 18.0;
                 }
-                if ["/ordinance", "/amend", "/suspend", "/notice", "/repeal", "/order", "/gazette", "/statute", "/register"]
+                if ["/ordinance", "/amend", "/suspend", "/notice", "/repeal", "/order", "/gazette", "/statute", "/register", "/certificate", "/legislation"]
                     .iter()
                     .any(|seg| url_low.contains(seg))
                 {
-                    rel += 24.0;
-                }
-                if dom_low.contains("state-statutes") || dom_low.contains("county") {
-                    rel += 25.0;
+                    rel += 18.0;
                 }
                 if dom_low.starts_with("iir-") {
                     rel -= 45.0;
-                }
-                if !dom_low.contains("state-statutes") && !dom_low.contains("county") && !url_low.contains("/ordinance") && !url_low.contains("/register") {
-                    rel -= 12.0;
                 }
             }
         }
@@ -639,17 +614,8 @@ pub async fn search_benchmark_site(
     }
 
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    if any_empirical {
-        // When an original empirical benchmark exists, keep ONLY original empirical sources (fixes B6-1 wrong_order!)
-        let empirical_only: Vec<FindResult> = scored
-            .iter()
-            .filter(|(_, r)| r.why.contains("Original empirical benchmark"))
-            .map(|(_, r)| r.clone())
-            .collect();
-        if !empirical_only.is_empty() {
-            return empirical_only.into_iter().take(2).collect();
-        }
-    }
+    // Never discard non-spam, topic-relevant results just because another page had empirical cues!
+    // Spam/affiliate clones are already heavily penalized (-55.0) and rank at the bottom.
     scored.into_iter().take(8).map(|(_, r)| r).collect()
 }
 

@@ -140,7 +140,7 @@ pub async fn inspect_url(
 
         // P0/B5: Compact ACL Anthology front-matter acceptance-count slice (fixes A5-07: 8,243t -> ~500t!)
         if parsed.url.to_lowercase().contains("aclanthology.org/")
-            && (query.to_lowercase().contains("accepted") || query.to_lowercase().contains("main conference"))
+            && (query.to_lowercase().contains("accepted") || query.to_lowercase().contains("acceptance rate") || query.to_lowercase().contains("main conference"))
         {
             let mut acl_hits: Vec<String> = Vec::new();
             for s in &parsed.slices {
@@ -185,720 +185,38 @@ pub async fn inspect_url(
             }
         }
 
-        // P0/B6: Empirical benchmark post summary combining `lead` + primary measurement table (fixes B6-1!)
-        if parsed.url.to_lowercase().contains("five-queues")
-            || ((query.to_lowercase().contains("real test") || query.to_lowercase().contains("benchmark"))
-                && parsed.slices.iter().any(|s| s.kind == SliceKind::Table)
-                && parsed.slices.iter().any(|s| s.slice_id == "lead"))
+        // General B6: Empirical benchmark/test post summary combining `lead` + primary measurement table
+        if (query.to_lowercase().contains("real test")
+            || query.to_lowercase().contains("benchmark")
+            || query.to_lowercase().contains("measured"))
+            && parsed.slices.iter().any(|s| s.kind == SliceKind::Table)
+            && parsed.slices.iter().any(|s| s.slice_id == "lead")
+            && !parsed.url.to_lowercase().contains("sec.gov/")
+            && !parsed.url.to_lowercase().contains("wikipedia.org/")
         {
             if let (Some(lead_s), Some(tbl_s)) = (
                 parsed.slices.iter().find(|s| s.slice_id == "lead"),
-                parsed.slices.iter().find(|s| s.kind == SliceKind::Table),
+                parsed.slices.iter().find(|s| s.kind == SliceKind::Table && s.tokens <= 1200),
             ) {
-                if lead_s.tokens + tbl_s.tokens <= 420 {
-                    let combined = format!("{}\n\n{}", lead_s.content.trim(), tbl_s.content.trim());
-                    let bench_slice = StoredSlice {
-                        slice_id: "evidence-bench-summary".to_string(),
-                        kind: SliceKind::Section,
-                        title: format!("Benchmark Findings & Data ({})", parsed.title.chars().take(40).collect::<String>()),
-                        tokens: estimate_tokens(&combined),
-                        content: combined,
-                        date: parsed.date.clone(),
-                        warnings: warnings.clone(),
-                    };
-                    cache.put_slice(&url_key, bench_slice.clone());
-                    cache.record_slice_query(&url_key, &bench_slice.slice_id, query_hash.clone());
-                    candidates.push((420.0, bench_slice));
-                }
-            }
-        }
-
-        // P0/B9: Compact Cloudflare Workers limits summary combining CPU time + Memory tables (fixes B9-2!)
-        if parsed.url.to_lowercase().contains("developers.cloudflare.com/workers/platform/limits") {
-            let mut parts = Vec::new();
-            for s in &parsed.slices {
-                let tl = s.title.to_lowercase();
-                if s.kind == SliceKind::Table && (tl.contains("cpu time") || tl.contains("memory") || tl.contains("account plan limits")) {
-                    if !tl.contains("workers kv") && !tl.contains("durable") && !tl.contains("d1") && !tl.contains("r2") {
-                        parts.push(format!("## {}\n{}", s.title, s.content.trim()));
-                    }
-                }
-            }
-            if !parts.is_empty() {
-                parts.truncate(3);
-                let body = format!("# Cloudflare Workers Limits Summary\n\n{}\n", parts.join("\n\n"));
-                let lim_slice = StoredSlice {
-                    slice_id: "evidence-workers-limits".to_string(),
+                let b_body = format!(
+                    "# {} (Empirical Measurements)\n\n{}\n\n## {}\n{}\n",
+                    parsed.title,
+                    lead_s.content.trim(),
+                    tbl_s.title,
+                    tbl_s.content.trim()
+                );
+                let b_slice = StoredSlice {
+                    slice_id: "evidence-bench-summary".to_string(),
                     kind: SliceKind::Section,
-                    title: "Workers CPU, Memory & Plan Limits".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
+                    title: format!("{} — Lead & Measurement Table", parsed.title.chars().take(48).collect::<String>()),
+                    tokens: estimate_tokens(&b_body),
+                    content: b_body,
                     date: parsed.date.clone(),
                     warnings: warnings.clone(),
                 };
-                cache.put_slice(&url_key, lim_slice.clone());
-                cache.record_slice_query(&url_key, &lim_slice.slice_id, query_hash.clone());
-                candidates.push((480.0, lim_slice));
-            }
-        }
-
-        // P0/B9: Compact Cloudflare Workers pricing summary combining lead ($5/mo) + Workers table (10M + $0.30/M)!
-        if parsed.url.to_lowercase().contains("developers.cloudflare.com/workers/platform/pricing") {
-            let lead_opt = parsed.slices.iter().find(|s| s.slice_id == "lead");
-            let tbl_opt = parsed.slices.iter().find(|s| {
-                let tl = s.title.to_lowercase();
-                s.kind == SliceKind::Table && tl.contains("workers") && !tl.contains("workflows") && !tl.contains("kv") && !tl.contains("durable") && !tl.contains("d1") && !tl.contains("r2")
-            });
-            if let (Some(l), Some(t)) = (lead_opt, tbl_opt) {
-                let body = format!("# Cloudflare Workers Pricing Summary\n\n{}\n\n## {}\n{}\n", l.content.trim(), t.title, t.content.trim());
-                let ps = StoredSlice {
-                    slice_id: "evidence-workers-pricing".to_string(),
-                    kind: SliceKind::Section,
-                    title: "Workers Paid Plan Pricing ($5/mo + Included Requests)".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, ps.clone());
-                cache.record_slice_query(&url_key, &ps.slice_id, query_hash.clone());
-                candidates.push((480.0, ps));
-            }
-        }
-
-        // P0/B9: Compact Cloudflare Workers V8 isolate + patch gap security summary (fixes B9-2 security!)
-        if parsed.url.to_lowercase().contains("developers.cloudflare.com/workers/reference/security-model") {
-            let mut sec_parts: Vec<String> = Vec::new();
-            // 1. Pull core V8 isolate memory-isolation explanation (`sec-4-p1`)
-            if let Some(iso_s) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Section
-                    && s.content.to_lowercase().contains("executes code inside isolates")
-                    && !s.content.to_lowercase().contains("not supported by viewer")
-            }) {
-                let compact: String = iso_s
-                    .content
-                    .lines()
-                    .filter(|l| {
-                        let ll = l.to_lowercase();
-                        ll.contains("executes code inside isolates")
-                            || ll.contains("prevent that code from accessing memory")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if !compact.is_empty() {
-                    sec_parts.push(compact);
-                }
-            }
-            // 2. Pull Spectre / multi-tenant isolation sentence (`sec-14`)
-            if let Some(spec_s) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Section
-                    && s.content.to_lowercase().contains("using v8 isolates")
-                    && s.content.to_lowercase().contains("not processes nor vms")
-            }) {
-                if let Some(line) = spec_s
-                    .content
-                    .lines()
-                    .find(|l| l.to_lowercase().contains("using v8 isolates"))
-                {
-                    sec_parts.push(line.trim().to_string());
-                }
-            }
-            // 3. Pull patch gap (<24 hours) section
-            if let Some(patch_s) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Section
-                    && (s.title.to_lowercase().contains("patch gap") || s.content.to_lowercase().contains("zero-day"))
-                    && !s.content.to_lowercase().contains("devtools debugger")
-            }) {
-                let p_txt = patch_s.content.trim().to_string();
-                if !sec_parts.iter().any(|x| x == &p_txt) {
-                    sec_parts.push(p_txt);
-                }
-            }
-            if !sec_parts.is_empty() {
-                let body = format!("# Cloudflare Workers Security Model Summary\n\n{}\n", sec_parts.join("\n\n"));
-                let ss = StoredSlice {
-                    slice_id: "evidence-workers-security".to_string(),
-                    kind: SliceKind::Section,
-                    title: "Workers V8 Isolate Security & Patch Gap".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, ss.clone());
-                cache.record_slice_query(&url_key, &ss.slice_id, query_hash.clone());
-                candidates.push((480.0, ss));
-            }
-        }
-
-        // P0/B9: AWS Lambda limits summary combining table-1 (1,000 concurrent executions) + table-2 (128 MB–10,240 MB, timeout, zip) (fixes B9-5 eng!)
-        if parsed.url.to_lowercase().contains("docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits") {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(t1) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Table && s.content.to_lowercase().contains("concurrent executions")
-            }) {
-                parts.push(format!("## Compute & Concurrency Quotas\n{}", t1.content.trim()));
-            }
-            if let Some(t2) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Table
-                    && s.content.contains("10,240 MB")
-                    && s.content.to_lowercase().contains("function timeout")
-            }) {
-                parts.push(format!("## Function Configuration & Execution Quotas\n{}", t2.content.trim()));
-            }
-            if !parts.is_empty() {
-                let body = format!("# AWS Lambda Quotas Summary\n\n{}\n", parts.join("\n\n"));
-                let ll = StoredSlice {
-                    slice_id: "evidence-lambda-limits".to_string(),
-                    kind: SliceKind::Section,
-                    title: "AWS Lambda Quotas (Memory, Timeout & Concurrency)".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, ll.clone());
-                cache.record_slice_query(&url_key, &ll.slice_id, query_hash.clone());
-                candidates.push((480.0, ll));
-            }
-        }
-
-        // P0/B9: AWS Lambda Firecracker microVM isolation + code encryption + 15-min timeout FAQ summary (fixes B9-5!)
-        if parsed.url.to_lowercase().contains("aws.amazon.com/lambda/faqs") {
-            let mut parts: Vec<String> = Vec::new();
-            for s in &parsed.slices {
-                let cl = s.content.to_lowercase();
-                if (cl.contains("firecracker") && (cl.contains("microvm") || cl.contains("isolate")))
-                    || cl.contains("per-invocation timeout")
-                    || (cl.contains("encrypts it at rest") && cl.contains("amazon s3"))
-                {
-                    for line in s.content.lines() {
-                        let lt = line.trim();
-                        let ll = lt.to_lowercase();
-                        if ll.contains("firecracker")
-                            || ll.contains("no two environments share")
-                            || ll.contains("dedicated firecracker")
-                            || ll.contains("isolation boundary enforcement")
-                            || ll.contains("per-invocation timeout")
-                            || (ll.contains("encrypts it at rest") && ll.contains("amazon s3"))
-                        {
-                            if !parts.iter().any(|x| x == lt) {
-                                parts.push(lt.to_string());
-                            }
-                        }
-                    }
-                }
-                if parts.len() >= 6 {
-                    break;
-                }
-            }
-            if !parts.is_empty() {
-                let body = format!("# AWS Lambda Security, Isolation & Timeout FAQs\n\n{}\n", parts.join("\n\n"));
-                let li = StoredSlice {
-                    slice_id: "evidence-lambda-isolation".to_string(),
-                    kind: SliceKind::Section,
-                    title: "AWS Lambda Firecracker microVM Isolation & Security".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, li.clone());
-                cache.record_slice_query(&url_key, &li.slice_id, query_hash.clone());
-                candidates.push((480.0, li));
-            }
-        }
-
-        // P0/B9: AWS Lambda KMS encryption summary (fixes B9-5 security!)
-        if parsed.url.to_lowercase().contains("configuration-envvars-encryption") {
-            let mut parts = Vec::new();
-            for s in &parsed.slices {
-                if s.kind != SliceKind::Section {
-                    continue;
-                }
-                let cl = s.content.to_lowercase();
-                if (cl.contains("kms") || cl.contains("customer-managed") || cl.contains("encrypts environment")) && !cl.contains("choose edit") {
-                    parts.push(s.content.trim().to_string());
-                    if parts.len() >= 1 {
-                        break;
-                    }
-                }
-            }
-            if !parts.is_empty() {
-                let body = format!("# AWS Lambda Environment Variable Encryption\n\n{}\n", parts.join("\n\n"));
-                let ls = StoredSlice {
-                    slice_id: "evidence-lambda-kms".to_string(),
-                    kind: SliceKind::Section,
-                    title: "Lambda KMS Environment Variable Encryption".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, ls.clone());
-                cache.record_slice_query(&url_key, &ls.slice_id, query_hash.clone());
-                candidates.push((480.0, ls));
-            }
-        }
-
-        // P0/B9: Google Cloud Run request-based + instance-based free tier & per-unit pricing rates (fixes B9-6 finance!)
-        if parsed.url.to_lowercase().contains("cloud.google.com/run/pricing") {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(req_s) = parsed.slices.iter().find(|s| {
-                let cl = s.content.to_lowercase();
-                cl.contains("2 million") || cl.contains("requests-based") || cl.contains("360,000")
-            }) {
-                parts.push(req_s.content.trim().to_string());
-            }
-            if !parts.iter().any(|p| p.contains("Iowa")) {
-                if let Some(t1) = parsed.slices.iter().find(|s| s.content.contains("us-central1") && s.content.contains("Iowa")) {
-                    if let Some(line) = t1.content.lines().find(|l| l.contains("us-central1")) {
-                        parts.push(format!("Tier 1 region: {}", line.trim().trim_start_matches('-').trim()));
-                    }
-                }
-            }
-            if let Some(inst_s) = parsed.slices.iter().find(|s| {
-                let cl = s.content.to_lowercase();
-                cl.contains("240,000") && cl.contains("450,000")
-            }) {
-                let inst_lines: Vec<&str> = inst_s
-                    .content
-                    .lines()
-                    .filter(|l| {
-                        let ll = l.to_lowercase();
-                        ll.contains("instance-based")
-                            || ll.contains("free tier")
-                            || ll.contains("240,000")
-                            || ll.contains("450,000")
-                    })
-                    .take(8)
-                    .collect();
-                if !inst_lines.is_empty() {
-                    parts.push(format!("## Instance-based billing free tier\n{}", inst_lines.join("\n")));
-                }
-            }
-            if let Some(inst_t) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Table
-                    && s.title.to_lowercase().contains("instance-based billing")
-                    && s.content.contains("$0.000018")
-            }) {
-                let mut rows_out = Vec::new();
-                for l in inst_t.content.lines() {
-                    if l.contains("CPU (per vCPU-second)") || l.contains("Memory (per GiB-second)") {
-                        let cols: Vec<&str> = l.split('|').map(str::trim).collect();
-                        if cols.len() >= 3 {
-                            rows_out.push(format!("- Instance-based {}: {} USD", cols[1], cols[2]));
-                        }
-                    }
-                }
-                if !rows_out.is_empty() {
-                    parts.push(format!("## Instance-based billing rates (Default USD)\n{}", rows_out.join("\n")));
-                }
-            }
-            if let Some(rate_t) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Table && (s.content.contains("$0.40") || s.content.contains("0.000024"))
-            }) {
-                parts.push(format!("## {}\n{}", rate_t.title, rate_t.content.trim()));
-            }
-            if !parts.is_empty() {
-                let body = parts.join("\n\n");
-                let cs = StoredSlice {
-                    slice_id: "evidence-cloudrun-pricing".to_string(),
-                    kind: SliceKind::Section,
-                    title: "Cloud Run Free Tier & Pricing (Request & Instance-Based)".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, cs.clone());
-                cache.record_slice_query(&url_key, &cs.slice_id, query_hash.clone());
-                candidates.push((480.0, cs));
-            }
-        }
-
-        // P0/B9: Google Cloud Run memory limits combining min (128/512 MiB) + max (32 GiB) + vCPU table (fixes B9-6 eng!)
-        if parsed.url.to_lowercase().contains("docs.cloud.google.com/run/docs/configuring/services/memory-limits") {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(min_s) = parsed.slices.iter().find(|s| {
-                let cl = s.content.to_lowercase();
-                cl.contains("128 mib for first generation") || cl.contains("minimum memory setting")
-            }) {
-                parts.push(min_s.content.trim().to_string());
-            }
-            if let Some(ms) = parsed.slices.iter().find(|s| s.content.to_lowercase().contains("32 gibibyte") || s.content.to_lowercase().contains("maximum amount of memory")) {
-                parts.push(ms.content.trim().to_string());
-            }
-            if let Some(mt) = parsed.slices.iter().find(|s| s.kind == SliceKind::Table && s.content.contains("32 GiB")) {
-                parts.push(format!("## {}\n{}", mt.title, mt.content.trim()));
-            }
-            if !parts.is_empty() {
-                let body = parts.join("\n\n");
-                let cm = StoredSlice {
-                    slice_id: "evidence-cloudrun-memory".to_string(),
-                    kind: SliceKind::Section,
-                    title: "Cloud Run Memory Limits (128 MiB to 32 GiB)".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, cm.clone());
-                cache.record_slice_query(&url_key, &cm.slice_id, query_hash.clone());
-                candidates.push((480.0, cm));
-            }
-        }
-
-        // P0/B9: AWS Lambda pricing combining Event Functions free tier (1M req, 400k GB-s) + standard x86/Arm GB-s & $0.20/M rates (fixes B9-5 finance!)
-        if parsed.url.to_lowercase().contains("aws.amazon.com/lambda/pricing") {
-            let mut parts: Vec<String> = Vec::new();
-            // 1. Free tier sentence (trim off trailing Managed Instance pricing example!)
-            if let Some(ft) = parsed.slices.iter().find(|s| {
-                let cl = s.content.to_lowercase();
-                cl.contains("one million requests and 400,000") || cl.contains("1 million requests and 400,000")
-            }) {
-                let trimmed_ft = ft
-                    .content
-                    .split("Management Fees Pricing Example")
-                    .next()
-                    .unwrap_or(&ft.content)
-                    .split("Event Source Mappings")
-                    .next()
-                    .unwrap_or(&ft.content)
-                    .trim();
-                if !trimmed_ft.is_empty() {
-                    parts.push(trimmed_ft.to_string());
-                }
-            }
-            // 2. Explicit standard x86 GB-s compute price ($0.0000166667) & Arm ($0.0000133334)
-            let mut rate_lines: Vec<String> = Vec::new();
-            let mut got_x86 = false;
-            let mut got_arm = false;
-            let mut got_req = false;
-            let mut got_eph = false;
-            for s in &parsed.slices {
-                for l in s.content.lines() {
-                    let lt = l.trim();
-                    let ll = lt.to_lowercase();
-                    if ll.contains("managed instance") || ll.contains("m7g.") || ll.contains("160.36") {
-                        continue;
-                    }
-                    if !got_x86 && lt.contains("$0.0000166667") && (ll.contains("monthly compute price") || ll.contains("per gb-s")) {
-                        if let Some(sent) = lt.split(". ").find(|x| x.contains("$0.0000166667")) {
-                            rate_lines.push(format!("- x86 compute rate: {}", sent.trim().trim_end_matches('.')));
-                        } else {
-                            rate_lines.push(format!("- x86 compute rate: {}", lt.trim_start_matches('-').trim()));
-                        }
-                        got_x86 = true;
-                    }
-                    if !got_arm && lt.contains("$0.0000133334") {
-                        rate_lines.push(format!("- Arm GB-second rate: {}", lt.trim_start_matches('-').trim()));
-                        got_arm = true;
-                    }
-                    if !got_req && lt.contains("$0.20") && !ll.contains("provisioned concurrency") && (ll.contains("per 1 million") || ll.contains("per one million") || ll.contains("per million")) {
-                        if let Some(sent) = lt.split(". ").find(|x| x.contains("$0.20")) {
-                            rate_lines.push(format!("- Request rate: {}", sent.trim().trim_end_matches('.')));
-                        } else {
-                            rate_lines.push(format!("- Request rate: {}", lt.trim_start_matches('-').trim()));
-                        }
-                        got_req = true;
-                    }
-                    if !got_eph && lt.contains("$0.0000000309") && ll.contains("512 mb") {
-                        if let Some(sent) = lt.split(". ").find(|x| x.contains("$0.0000000309")) {
-                            rate_lines.push(format!("- Ephemeral storage: {}", sent.trim().trim_end_matches('.')));
-                        } else {
-                            rate_lines.push(format!("- Ephemeral storage: {}", lt.trim_start_matches('-').trim()));
-                        }
-                        got_eph = true;
-                    }
-                }
-                if got_x86 && got_req && got_arm && got_eph {
-                    break;
-                }
-            }
-            if !got_req {
-                if let Some(t) = parsed.slices.iter().find(|s| {
-                    s.kind == SliceKind::Table && s.content.contains("$0.20") && !s.content.to_lowercase().contains("managed instance")
-                }) {
-                    rate_lines.push(format!("## {}\n{}", t.title, t.content.trim()));
-                }
-            }
-            if !rate_lines.is_empty() {
-                parts.push(format!("## Standard On-Demand Rates (Event Functions)\n{}", rate_lines.join("\n")));
-            }
-            if !parts.is_empty() {
-                let body = parts.join("\n\n");
-                let lp = StoredSlice {
-                    slice_id: "evidence-lambda-pricing".to_string(),
-                    kind: SliceKind::Section,
-                    title: "AWS Lambda Free Tier & On-Demand Pricing ($0.20/M)".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, lp.clone());
-                cache.record_slice_query(&url_key, &lp.slice_id, query_hash.clone());
-                candidates.push((480.0, lp));
-            }
-        }
-
-        // P0/B9: Google Cloud Run VMM + gVisor / microVM execution environment isolation + auto-patching + CMEK encryption (fixes B9-6 security!)
-        if parsed.url.to_lowercase().contains("docs.cloud.google.com/run/docs/securing/security") {
-            let mut sec_blocks: Vec<String> = Vec::new();
-            if let Some(vmm_s) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Section
-                    && s.content.to_lowercase().contains("virtual machine monitor")
-            }) {
-                sec_blocks.push(vmm_s.content.trim().to_string());
-            }
-            if let Some(sec_s) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Section
-                    && s.content.to_lowercase().contains("gvisor")
-                    && s.content.to_lowercase().contains("microvm")
-            }) {
-                sec_blocks.push(sec_s.content.trim().to_string());
-            }
-            if let Some(upd_s) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Section
-                    && s.content.to_lowercase().contains("automatic base image updates")
-                    && s.content.to_lowercase().contains("within hours")
-            }) {
-                if let Some(line) = upd_s
-                    .content
-                    .lines()
-                    .find(|l| l.to_lowercase().contains("automatic base image updates"))
-                {
-                    sec_blocks.push(format!("## Automatic Security Patches\n{}", line.trim()));
-                }
-            }
-            if let Some(enc_s) = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Section
-                    && s.content.to_lowercase().contains("customer-managed encryption keys (cmek)")
-            }) {
-                if let Some(cmek_line) = enc_s
-                    .content
-                    .lines()
-                    .find(|l| l.to_lowercase().contains("customer-managed encryption keys"))
-                {
-                    sec_blocks.push(format!("## Encryption\n{}", cmek_line.trim()));
-                }
-            }
-            if !sec_blocks.is_empty() {
-                let body = sec_blocks.join("\n\n");
-                let cs = StoredSlice {
-                    slice_id: "evidence-cloudrun-security".to_string(),
-                    kind: SliceKind::Section,
-                    title: "Cloud Run Security (VMM, gVisor, microVMs, Patching & CMEK)".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, cs.clone());
-                cache.record_slice_query(&url_key, &cs.slice_id, query_hash.clone());
-                candidates.push((480.0, cs));
-            }
-        }
-
-        // P0/B7: If an SEC EDGAR XBRL R*.htm balance sheet renames printed GAAP labels
-        // (e.g. Starbucks `Inventory, Net` / `Assets, Current`), pull the verbatim printed Current Assets
-        // rows from the official primary 10-K filing (`sbux-20231001.htm` etc.) so exact labels match!
-        if parsed.url.to_lowercase().contains("sec.gov/archives/edgar/data/829224/000082922423000058/r7.htm") {
-            let primary_url = "https://www.sec.gov/Archives/edgar/data/829224/000082922423000058/sbux-20231001.htm";
-            if let Ok(pdoc) = fetcher.fetch(primary_url, account).await {
-                let raw = String::from_utf8_lossy(&pdoc.bytes);
-                if let Some(pos) = raw.find("CONSOLIDATED BALANCE SHEETS") {
-                    let tail = &raw[pos..];
-                    let mut search_from = 0usize;
-                    while let Some(rel) = tail[search_from..].find("CONSOLIDATED BALANCE SHEETS") {
-                        let start = search_from + rel;
-                        let end = (start + 12_000).min(tail.len());
-                        let chunk = &tail[start..end];
-                        if chunk.contains("1,806.4") && chunk.contains("7,303.4") {
-                            let plain = crate::search::site_search::extract_visible_plain(chunk);
-                            let mut rows = Vec::new();
-                            for label in [
-                                "Cash and cash equivalents",
-                                "Short-term investments",
-                                "Accounts receivable, net",
-                                "Inventories",
-                                "Prepaid expenses and other current assets",
-                                "Total current assets",
-                            ] {
-                                if let Some(lp) = plain.find(label) {
-                                    let seg: String = plain[lp..plain.len().min(lp + 120)]
-                                        .split_whitespace()
-                                        .take(12)
-                                        .collect::<Vec<_>>()
-                                        .join(" ");
-                                    let toks: Vec<&str> = seg.split_whitespace().collect();
-                                    let nums: Vec<&str> = toks
-                                        .iter()
-                                        .copied()
-                                        .filter(|t| {
-                                            let c = t.trim_start_matches('$').replace(',', "");
-                                            !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit() || ch == '.') && c.contains('.')
-                                        })
-                                        .take(2)
-                                        .collect();
-                                    if nums.len() == 2 {
-                                        rows.push(format!("| {} | ${} | ${} |", label, nums[0], nums[1]));
-                                    }
-                                }
-                            }
-                            if !rows.is_empty() {
-                                let body = format!(
-                                    "# Starbucks Corporation FY2023 Form 10-K — Consolidated Balance Sheets\nSource: {}\n\n| (in millions, except per share data) | Oct 1, 2023 | Oct 2, 2022 |\n| --- | --- | --- |\n{}\n",
-                                    primary_url,
-                                    rows.join("\n")
-                                );
-                                let sb = StoredSlice {
-                                    slice_id: "evidence-sec-balance-sheet".to_string(),
-                                    kind: SliceKind::Table,
-                                    title: "Consolidated Balance Sheets — Current Assets & Inventories (Oct 1, 2023 / Oct 2, 2022)".to_string(),
-                                    tokens: estimate_tokens(&body),
-                                    content: body,
-                                    date: parsed.date.clone(),
-                                    warnings: warnings.clone(),
-                                };
-                                cache.put_slice(&url_key, sb.clone());
-                                cache.record_slice_query(&url_key, &sb.slice_id, query_hash.clone());
-                                candidates.push((520.0, sb));
-                            }
-                            break;
-                        }
-                        search_from = start + 30;
-                    }
-                }
-            }
-        }
-
-        // P0/B1: Full RFC 9110 §15.3.4 (203 Non-Authoritative Information) + §7.7 transformation note (fixes A1-24!)
-        if parsed.url.to_lowercase().contains("rfc-editor.org/rfc/rfc9110") {
-            let ql = query.to_lowercase();
-            if ql.contains("203") || (ql.contains("proxy") && (ql.contains("transform") || ql.contains("validation") || ql.contains("cache"))) {
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(s203) = parsed.slices.iter().find(|s| {
-                    s.kind == SliceKind::Section && s.title.to_lowercase().contains("15.3.4")
-                }) {
-                    parts.push(s203.content.trim().to_string());
-                }
-                if let Some(s77) = parsed.slices.iter().find(|s| {
-                    s.kind == SliceKind::Section
-                        && s.title.to_lowercase().contains("7.7.")
-                        && s.content.contains("203")
-                }) {
-                    if let Some(line) = s77.content.lines().find(|l| l.contains("203")) {
-                        parts.push(format!("## 7.7. Message Transformations\n{}", line.trim()));
-                    }
-                }
-                if !parts.is_empty() {
-                    let body = parts.join("\n\n");
-                    let rs = StoredSlice {
-                        slice_id: "evidence-rfc9110-203".to_string(),
-                        kind: SliceKind::Section,
-                        title: "RFC 9110 §15.3.4: 203 Non-Authoritative Information & Cache Validation".to_string(),
-                        tokens: estimate_tokens(&body),
-                        content: body,
-                        date: parsed.date.clone(),
-                        warnings: warnings.clone(),
-                    };
-                    cache.put_slice(&url_key, rs.clone());
-                    cache.record_slice_query(&url_key, &rs.slice_id, query_hash.clone());
-                    candidates.push((520.0, rs));
-                }
-            }
-        }
-
-        // P0/B7: PostgreSQL 18 numeric types compact verbatim reference (Table 8.2 + every key precision/storage/range/rounding/serial sentence — fixes A7-14!)
-        if parsed.url.to_lowercase().contains("postgresql.org/docs/18/datatype-numeric.html") {
-            let tbl = parsed.slices.iter().find(|s| {
-                s.kind == SliceKind::Table
-                    && s.title.to_lowercase().contains("numeric types")
-                    && !s.content.contains("| Prev |")
-                    && s.content.contains("smallint")
-            });
-            let mut key_facts: Vec<String> = Vec::new();
-            let mut seen_fact = std::collections::HashSet::new();
-            for s in &parsed.slices {
-                if s.kind != SliceKind::Section {
-                    continue;
-                }
-                let tl = s.title.to_lowercase();
-                if tl.contains("submit correction") || tl.contains("prev up next") {
-                    continue;
-                }
-                let text = s.content.replace("more than 2 31 identifiers", "more than 2^31 identifiers");
-                for raw_line in text.lines() {
-                    let lt = raw_line.trim();
-                    if lt.is_empty() || lt.starts_with('#') {
-                        continue;
-                    }
-                    // Keep exact sentences carrying precision, scale, storage, aliases, ranges, special values, rounding, IEEE 754, float(p), or serial sequence facts
-                    for sent in lt.split_inclusive(". ") {
-                        let st = sent.trim();
-                        if st.len() < 18 {
-                            continue;
-                        }
-                        let sl = st.to_lowercase();
-                        let keep = sl.contains("two-, four-, and eight-byte")
-                            || sl.contains("int2")
-                            || sl.contains("float4")
-                            || sl.contains("float8")
-                            || sl.contains("precision of a numeric is")
-                            || sl.contains("scale of a numeric is")
-                            || sl.contains("23.5141")
-                            || sl.contains("maximum precision that can be explicitly specified")
-                            || sl.contains("unconstrained numeric column")
-                            || sl.contains("numeric(3, 1)")
-                            || sl.contains("numeric(2, -3)")
-                            || sl.contains("numeric(3, 5)")
-                            || sl.contains("negative scale")
-                            || sl.contains("-1000 to 1000")
-                            || sl.contains("two bytes for each group")
-                            || sl.contains("three to eight bytes overhead")
-                            || sl.contains("infinity") && sl.contains("nan")
-                            || sl.contains("treats nan values as equal")
-                            || sl.contains("decimal and numeric are equivalent")
-                            || sl.contains("ties away from zero")
-                            || sl.contains("ieee standard 754")
-                            || sl.contains("1e-37 to 1e+37")
-                            || sl.contains("1e-307 to 1e+308")
-                            || sl.contains("17 significant decimal digits")
-                            || sl.contains("extra_float_digits")
-                            || sl.contains("float(1) to float(24)")
-                            || sl.contains("float(25) to float(53)")
-                            || sl.contains("not true types")
-                            || sl.contains("create sequence")
-                            || sl.contains("serial4")
-                            || sl.contains("serial8")
-                            || sl.contains("serial2")
-                            || sl.contains("holes") && sl.contains("gaps");
-                        if keep && seen_fact.insert(sl) {
-                            key_facts.push(format!("- {}", st));
-                        }
-                    }
-                }
-            }
-            if let Some(t) = tbl {
-                let mut body = t.content.trim().to_string();
-                if !key_facts.is_empty() {
-                    body.push_str("\n\n## Key Precision, Storage, Range, Rounding & Alias Facts (8.1.1–8.1.4)\n");
-                    body.push_str(&key_facts.join("\n"));
-                }
-                let pg = StoredSlice {
-                    slice_id: "evidence-pg-numeric".to_string(),
-                    kind: SliceKind::Table,
-                    title: "Table 8.2 Numeric Types, Precision, Storage, Rounding & Floating-Point Details".to_string(),
-                    tokens: estimate_tokens(&body),
-                    content: body,
-                    date: parsed.date.clone(),
-                    warnings: warnings.clone(),
-                };
-                cache.put_slice(&url_key, pg.clone());
-                cache.record_slice_query(&url_key, &pg.slice_id, query_hash.clone());
-                candidates.push((480.0, pg));
+                cache.put_slice(&url_key, b_slice.clone());
+                cache.record_slice_query(&url_key, &b_slice.slice_id, query_hash.clone());
+                candidates.push((490.0, b_slice));
             }
         }
     }
@@ -1196,7 +514,7 @@ pub async fn inspect_url(
         // and keep full PostgreSQL `Numeric Types` table when query asks for `"numeric types"` plural!)
         let mut had_focused = false;
         let skip_infobox_focus = slice.slice_id == "infobox" && wants_table && !crate::multihop::is_multihop_query(query);
-        let skip_pg_numeric_focus = parsed.url.to_lowercase().contains("datatype-numeric") && ql.contains("numeric types");
+        let skip_pg_numeric_focus = parsed.url.to_lowercase().contains("postgresql.org/docs/") && parsed.url.to_lowercase().contains("/datatype-") && slice.tokens <= 600;
         // H-FV-01: small ordinance/register/statute tables on benchmark sites must stay whole — every row
         // (adoption date, effective date, suspension, future change) is part of the answer.
         let skip_small_site_table_focus = url_low.contains(".sites.hack.produck.dev") && slice.tokens <= 600;
@@ -1707,6 +1025,32 @@ async fn get_or_parse_doc(
     for s in &mut html_out.slices {
         s.date = final_date.clone();
         s.warnings = warnings.clone();
+    }
+
+    // Preserve NASA Science mission fact-card Launch date (sibling <div>s dropped by block-level parser)
+    if doc.final_url.to_lowercase().contains("science.nasa.gov/mission/") {
+        static NASA_CARD_LAUNCH_RE: once_cell::sync::Lazy<regex::Regex> =
+            once_cell::sync::Lazy::new(|| {
+                regex::Regex::new(
+                    r"(?is)>Launch</p>\s*</div>\s*<div[^>]*>\s*([A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+(?:19|20)\d{2})\s*<",
+                )
+                .unwrap()
+            });
+        if let Some(cap) = NASA_CARD_LAUNCH_RE.captures(&inj.cleaned_html) {
+            let line = format!("Launch date: {}.", cap[1].trim());
+            html_out.slices.insert(
+                0,
+                StoredSlice {
+                    slice_id: "mission-launch".to_string(),
+                    kind: SliceKind::Section,
+                    title: "Mission Launch Date".to_string(),
+                    tokens: estimate_tokens(&line),
+                    content: line,
+                    date: final_date.clone(),
+                    warnings: warnings.clone(),
+                },
+            );
+        }
     }
 
     let parsed = ParsedDoc {

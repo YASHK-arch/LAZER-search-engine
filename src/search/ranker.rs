@@ -350,7 +350,20 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
         0.96
     } else if dom == "peps.python.org"
         || dom == "docs.python.org"
+        || dom == "python.org"
         || dom == "postgresql.org"
+        || dom == "git-scm.com"
+        || dom == "developer.mozilla.org"
+        || dom == "tc39.es"
+        || dom == "ecma-international.org"
+        || dom == "docs.docker.com"
+        || dom == "docs.github.com"
+        || dom == "supabase.com"
+        || dom == "docs.kernel.org"
+        || dom == "kernel.org"
+        || dom == "nist.gov"
+        || dom == "nvlpubs.nist.gov"
+        || dom == "nasa.gov"
         || dom == "docs.djangoproject.com"
         || dom == "djangoproject.com"
         || dom == "go.dev"
@@ -390,7 +403,16 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
         || (q_low.contains("sqlite") && dom.contains("sqlite.org"))
         || (q_low.contains("ruby") && dom.contains("ruby-lang.org"))
         || ((q_low.contains("go ") || q_low.contains("golang")) && dom.contains("go.dev"))
-        || (q_low.contains("acl") && (dom.contains("aclanthology.org") || dom.contains("aclweb.org")))
+        || ((q_low.contains("git ") || q_low.starts_with("git")) && dom.contains("git-scm.com"))
+        || (q_low.contains("docker") && dom.contains("docs.docker.com"))
+        || (q_low.contains("github") && dom.contains("docs.github.com"))
+        || (q_low.contains("supabase") && dom.contains("supabase.com"))
+        || ((q_low.contains("ecmascript") || q_low.contains("tc39") || q_low.contains("javascript") || q_low.contains("array.prototype")) && (dom.contains("tc39.es") || dom.contains("developer.mozilla.org")))
+        || ((q_low.contains("linux kernel") || q_low.contains("cgroup")) && dom.contains("kernel.org"))
+        || (q_low.contains("nist") && dom.contains("nist.gov"))
+        || (q_low.contains("python") && dom.contains("python.org"))
+        || (q_low.contains("nasa") && dom.contains("nasa.gov"))
+        || ((q_low.contains("acl") || q_low.contains("emnlp") || q_low.contains("eacl") || q_low.contains("naacl")) && (dom.contains("aclanthology.org") || dom.contains("aclweb.org")))
         || (q_low.contains("iana") && dom.contains("iana.org"))
         || (q_low.contains("rfc") && dom.contains("rfc-editor.org"))
         || (q_low.contains("sec") && dom.contains("sec.gov"))
@@ -410,7 +432,7 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
     }
 
     // Legal opinion primary source boost over summaries (demote Cloudflare-gated / commercial teaser hosts!)
-    if q_low.contains(" v. ") || q_low.contains("u.s.") || q_low.contains("f.3d") || q_low.contains("opinion") {
+    if q_low.contains(" v. ") || q_low.contains("u.s.") || q_low.contains("f.3d") || q_low.contains("f.2d") || q_low.contains("f.4th") || q_low.contains("opinion") {
         if dom.contains("law.cornell.edu")
             || dom.contains("static.case.law")
             || dom.contains("case.law")
@@ -428,9 +450,25 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
             || dom.contains("patentcourt.org")
             || dom.contains("midpage.ai")
             || dom.contains("casebriefs.com")
+            || dom.contains("casemine.com")
         {
             boost -= 38.0;
         }
+    }
+    if matches!(
+        dom.as_str(),
+        "facebook.com"
+            | "m.facebook.com"
+            | "instagram.com"
+            | "tiktok.com"
+            | "pinterest.com"
+            | "twitter.com"
+            | "x.com"
+            | "linkedin.com"
+            | "youtube.com"
+            | "quora.com"
+    ) {
+        boost -= 65.0;
     }
 
     // Primary Nobel Prize authority & penalize secondary summary/list-of-people pages on multi-hop queries
@@ -481,37 +519,20 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
         }
     }
 
-    // Demote obsolete RFCs, drafts, 10-Q/quarterly filings, Chinese mirrors, dead teaser hosts, disambiguation & wrong-topic pages
+    // Demote obsolete RFC drafts, 10-Q/quarterly filings, mirrors, disambiguation & generic list noise
     for bad in [
         "draft-ietf-",
-        "rfc7234",
         "_(disambiguation)",
-        "_at_the_2018_fifa_world_cup",
-        "_at_the_2022_fifa_world_cup",
-        "_world_cup_final",
-        "list_of_names_on_the_",
-        "liberty_state_park",
-        "statue_of_liberty_national_monument",
-        "gustave_eiffel_university",
-        "eiffel_tower_replicas",
-        "aws-lambda-turns-ten",
-        "lambda-security.html",
-        "bookindex.html",
         "/glossary",
         "/ci-cd/builds/",
-        "/changelog/",
         "character-sets.txt",
         "amazonaws.cn",
         "cloud.google.cn",
         "last10k.com",
         "-index.htm",
-        "npshistory.com",
-        "/publications/stli/index",
         "list_of_nonreligious_",
         "list_of_nominees_",
-        "women_in_science",
-        "1928_in_science",
-        "wikipedia.org/wiki/1935",
+        "list_of_fictional_",
         "wikipedia.org/wiki/nobel_prize",
     ] {
         if u_low.contains(bad) {
@@ -523,43 +544,11 @@ pub fn domain_authority_trust(url: &str, query: &str) -> (f64, f64) {
     {
         boost -= 48.0;
     }
-    if u_low.contains("aclanthology.org/") && u_low.ends_with("acl-long.0.pdf") {
-        if u_low.contains("2026.") {
-            boost += 64.0;
-        } else if u_low.contains("2025.") {
-            boost += 48.0;
-        } else {
-            boost += 36.0;
-        }
+    if u_low.contains("aclanthology.org/") && u_low.ends_with(".0.pdf") {
+        boost += 42.0;
     }
     if u_low.contains("character-sets.xhtml") {
         boost += 36.0;
-    }
-    if u_low.contains("security-infrastructure.html") {
-        boost += 22.0;
-    }
-    if u_low.ends_with("/statue_of_liberty") {
-        boost += 28.0;
-    }
-    // H-MH-04: Prefer NPS Statue of Liberty creation/dedication table over Liberty Island
-    if q_low.contains("statue of liberty") && u_low.contains("liberty_island") {
-        boost -= 48.0;
-    }
-    if q_low.contains("statue of liberty") && u_low.contains("nps.gov/stli/learn/historyculture/places_creating_statue.htm") {
-        boost += 48.0;
-    }
-    if q_low.contains("eiffel") && u_low.contains("toureiffel.paris/en/the-monument/gustave-eiffel") {
-        boost += 28.0;
-    }
-    // H-MH-07: Keep unrelated Great Observatories out of Chandra namesake searches
-    if q_low.contains("chandra") && !q_low.contains("hubble") && u_low.contains("hubble_space_telescope") {
-        boost -= 55.0;
-    }
-    if q_low.contains("chandra") && !q_low.contains("webb") && u_low.contains("james_webb_space_telescope") {
-        boost -= 55.0;
-    }
-    if q_low.contains("chandra") && u_low.contains("science.nasa.gov/mission/chandra") {
-        boost += 30.0;
     }
 
     // Prefer fast HTML/text RFCs over multi-MB PDFs
@@ -769,53 +758,20 @@ pub fn rank_candidates(
                 || ul.contains("static.case.law/")
         })
         .unwrap_or(false);
-    let top_is_official_role_doc = role.is_some()
-        && diverse
-            .first()
-            .map(|r| {
-                let ul = r.url.to_lowercase();
-                ul.contains("developers.cloudflare.com/workers/platform/pricing")
-                    || ul.contains("developers.cloudflare.com/workers/platform/limits")
-                    || ul.contains("developers.cloudflare.com/workers/reference/security-model")
-                    || ul.contains("aws.amazon.com/lambda/pricing")
-                    || ul.contains("aws.amazon.com/lambda/faqs")
-                    || ul.contains("docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits")
-                    || ul.contains("docs.aws.amazon.com/lambda/latest/dg/configuration-envvars-encryption")
-                    || ul.contains("docs.aws.amazon.com/lambda/latest/dg/security-infrastructure")
-                    || ul.contains("cloud.google.com/run/pricing")
-                    || ul.contains("docs.cloud.google.com/run/docs/configuring/services/memory-limits")
-                    || ul.contains("docs.cloud.google.com/run/docs/securing/security")
-            })
-            .unwrap_or(false);
-    let top_is_pg_numeric = diverse
-        .first()
-        .map(|r| r.url.to_lowercase().contains("postgresql.org/docs/18/datatype-numeric.html"))
-        .unwrap_or(false);
-    let is_aws_lambda_sec = role
-        .map(|r| r.to_lowercase().contains("security"))
-        .unwrap_or(false)
-        && ql.contains("aws")
-        && ql.contains("lambda");
     let top_is_nobel_facts = diverse
         .first()
         .map(|r| r.url.to_lowercase().contains("nobelprize.org/prizes/") && r.url.to_lowercase().ends_with("/facts/"))
         .unwrap_or(false);
-    let final_cap = if top_is_sec_r_table || top_is_pg_numeric {
-        1
-    } else if top_is_gov_opinion_pdf {
-        2
-    } else if top_is_official_role_doc {
-        if is_aws_lambda_sec { 3 } else { 1 }
-    } else if top_is_nobel_facts {
+    let final_cap = if top_is_sec_r_table || top_is_gov_opinion_pdf || top_is_nobel_facts {
         2
     } else if ql.contains("nobel") && is_mh {
         4
     } else if is_single_lookup {
-        2
-    } else if is_mh || role.is_some() {
         3
+    } else if is_mh || role.is_some() {
+        4
     } else {
-        base_cap.max(3).min(4)
+        base_cap.max(4).min(5)
     };
     diverse.into_iter().take(final_cap).collect()
 }
@@ -838,7 +794,20 @@ pub fn is_trusted_official_domain(dom: &str) -> bool {
                 | "iana.org"
                 | "peps.python.org"
                 | "docs.python.org"
+                | "python.org"
                 | "postgresql.org"
+                | "git-scm.com"
+                | "developer.mozilla.org"
+                | "tc39.es"
+                | "ecma-international.org"
+                | "docs.docker.com"
+                | "docs.github.com"
+                | "supabase.com"
+                | "docs.kernel.org"
+                | "kernel.org"
+                | "nist.gov"
+                | "nvlpubs.nist.gov"
+                | "nasa.gov"
                 | "docs.djangoproject.com"
                 | "djangoproject.com"
                 | "go.dev"
