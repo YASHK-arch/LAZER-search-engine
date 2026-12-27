@@ -208,9 +208,10 @@ async fn find_handler(
     });
 
     if std::env::var("LAZER_LOG_CALLS").is_ok() {
-        let top: Vec<&str> = resp.results.iter().take(3).map(|r| r.url.as_str()).collect();
+        let take_n = if req.source.is_some() { 8 } else { 3 };
+        let top: Vec<&str> = resp.results.iter().take(take_n).map(|r| r.url.as_str()).collect();
         tracing::info!(
-            "FIND q={:?} role={:?} src={} -> {} hits ({}B, ~{}t) top3={:?}",
+            "FIND q={:?} role={:?} src={} -> {} hits ({}B, ~{}t) top={:?}",
             req.query,
             req.role,
             req.source.is_some(),
