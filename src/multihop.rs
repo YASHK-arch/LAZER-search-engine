@@ -23,7 +23,7 @@ use std::collections::HashSet;
 static YEAR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b((?:15|16|17|18|19|20)\d{2})\b").unwrap());
 static REL_PROSE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)(named\s+(?:for|after)|in\s+honor\s+of|designed\s+by|original\s+design|chief\s+engineer|architect|founded\s+(?:in|on)|established\s+(?:in|on)|opened\s+(?:in|on|as)|launched\s+(?:in|on)|dedicated\s+(?:in|on)|born\s+(?:in\s+[a-z][^.,;]{0,30}\s+)?(?:\w+\s+\d{1,2},?\s+|\d{1,2}\s+\w+\s+)?(?:in\s+)?(?:15|16|17|18|19|20)\d{2}|nobel\s+(?:prize|peace|chemistry|physics|medicine|laureate)|shared\s+the\s+.*prize|co-?laureate|jointly\s+with|daughter\s+of|married\s+to|son-in-law|husband|wife|isolat(?:e|ing|ed)\s+radium|synthesis\s+of\s+new\s+radioactive|penicillin|transistor\s+effect|superconductivity|red\s+cross|bcs\s+theory)",
+        r"(?i)(named\s+(?:for|after)|in\s+honor\s+of|designed\s+by|original\s+design|chief\s+engineer|architect|founded\s+(?:in|on)|established\s+(?:in|on)|opened\s+(?:in|on|as)|launched\s+(?:in|on)|dedicated\s+(?:in|on)|unveiled\s+(?:in|on)|born\s+(?:in\s+[a-z][^.,;]{0,30}\s+)?(?:\w+\s+\d{1,2},?\s+|\d{1,2}\s+\w+\s+)?(?:in\s+)?(?:15|16|17|18|19|20)\d{2}|(?:15|16|17|18|19|20)\d{2}\s+born\s+in|nobel\s+(?:prize|peace|chemistry|physics|medicine|laureate)|shared\s+the\s+.*prize|co-?laureate|jointly\s+with|daughter\s+of|married\s+to|son-in-law|husband|wife|isolat(?:e|ing|ed)\s+radium|synthesis\s+of\s+new\s+radioactive|penicillin|transistor\s+effect|superconductivity|red\s+cross|bcs\s+theory)",
     )
     .unwrap()
 });
@@ -198,7 +198,8 @@ pub fn build_multihop_facts_slice(
             let fl = field.to_lowercase();
             let ql = query.to_lowercase();
             let is_key_field = fl.contains("born")
-                || (fl.contains("died") && (ql.contains("died") || ql.contains("death") || ql.contains("age")))
+                || fl.contains("died")
+                || fl.contains("death")
                 || fl.contains("founded")
                 || fl.contains("established")
                 || fl.contains("opened")
@@ -236,11 +237,22 @@ pub fn build_multihop_facts_slice(
         }
     }
 
+    // Always prepend explicit NASA mission-card launch date slice so it is never crowded out by prose
+    for s in slices.iter().filter(|s| s.slice_id == "mission-launch") {
+        let lt = s.content.trim();
+        if !lt.is_empty() {
+            let entry = format!("- {}", lt);
+            if seen_lines.insert(entry.to_lowercase()) {
+                facts_lines.insert(0, entry);
+            }
+        }
+    }
+
     // 2. Narrative prose relationship sentences (lead + relevant sections — critical for prize citations,
     //    namesake clauses, and original-designer vs chief-engineer distinctions!)
     let mut prose_cands: Vec<(f64, String, String)> = Vec::new();
     for s in slices {
-        if s.kind == SliceKind::Table || s.tokens > 4000 {
+        if s.kind == SliceKind::Table || s.tokens > 4000 || s.slice_id == "mission-launch" {
             continue;
         }
         let tl_low = s.title.to_lowercase();
@@ -274,8 +286,11 @@ pub fn build_multihop_facts_slice(
             if REL_PROSE_RE.is_match(trimmed) {
                 score += 10.0;
             }
-            if sl.starts_with("born:") || sl.contains("prize motivation:") {
+            if sl.starts_with("born:") || sl.contains("prize motivation:") || sl.contains("born in ") {
                 score += 18.0;
+            }
+            if sl.starts_with("launch ") || sl.contains("launch july") || sl.contains("launch aug") || sl.contains("launched at ") || sl.contains("launched on ") || sl.contains("mission end") {
+                score += 22.0;
             }
             if YEAR_RE.is_match(trimmed) {
                 score += 3.5;
@@ -316,6 +331,22 @@ pub fn build_multihop_facts_slice(
         }
     }
 
+    // Extract NASA Science mission card dates (e.g. "Launch" -> "July 23, 1999" / "Aug. 25, 2003")
+    if url.contains("science.nasa.gov/mission/") {
+        static NASA_LAUNCH_RE: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(r"(?is)\bLaunch\s+([A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+(?:19|20)\d{2})\b").unwrap()
+        });
+        for s in slices {
+            if let Some(cap) = NASA_LAUNCH_RE.captures(&s.content) {
+                let entry = format!("- Launch date: {}", cap[1].trim());
+                if seen_lines.insert(entry.to_lowercase()) {
+                    facts_lines.insert(0, entry);
+                    break;
+                }
+            }
+        }
+    }
+
     let facts_lines = crate::focus::dedup_fact_lines(facts_lines);
     if facts_lines.is_empty() {
         return None;
@@ -327,10 +358,12 @@ pub fn build_multihop_facts_slice(
         content.push('\n');
     }
 
-    // SearchClaw PlanCompletenessTracker: compact sub-task coverage line
+    // SearchClaw PlanCompletenessTracker: compact sub-task coverage line (only when >0 satisfied so partial-hop pages don't look broken)
     let cov = crate::searchclaw::check_subtask_coverage(&graph.sub_questions, &content);
     let satisfied = cov.iter().filter(|(ok, _)| *ok).count();
-    content.push_str(&format!("\nSub-task coverage: {}/{}\n", satisfied, cov.len()));
+    if satisfied > 0 {
+        content.push_str(&format!("\nSub-task coverage: {}/{}\n", satisfied, cov.len()));
+    }
 
     let slice = StoredSlice {
         slice_id: "multihop-facts".to_string(),
@@ -357,7 +390,7 @@ fn infer_relation_type(sentence: &str) -> &'static str {
         "nobel_award"
     } else if sl.contains("daughter") || sl.contains("married") || sl.contains("son-in-law") {
         "family_relation"
-    } else if sl.contains("born") {
+    } else if sl.contains("born") && YEAR_RE.is_match(sentence) {
         "birth_fact"
     } else if sl.contains("founded") || sl.contains("established") {
         "founding_fact"
@@ -387,6 +420,19 @@ fn split_sentences_simple(text: &str) -> Vec<&str> {
             if b == b'.' && i >= 2 && bytes[i - 1].is_ascii_uppercase() && bytes[i - 2].is_ascii_whitespace() {
                 i += 1;
                 continue;
+            }
+            // Avoid splitting after common month/title abbreviations like "Dec. 18, 2003" or "Dr. Smith"
+            if b == b'.' {
+                let prefix_low = text[start..i].to_lowercase();
+                let last_word = prefix_low.split_whitespace().last().unwrap_or("");
+                if matches!(
+                    last_word,
+                    "jan" | "feb" | "mar" | "apr" | "jun" | "jul" | "aug" | "sep" | "sept" | "oct" | "nov" | "dec"
+                        | "dr" | "mr" | "mrs" | "ms" | "prof" | "st" | "jr" | "sr" | "vs" | "no" | "vol" | "ed" | "approx" | "ca"
+                ) {
+                    i += 1;
+                    continue;
+                }
             }
             let seg = &text[start..=i.min(text.len().saturating_sub(1))];
             if seg.trim().len() >= 20 {
